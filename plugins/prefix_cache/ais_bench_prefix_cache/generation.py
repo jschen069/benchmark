@@ -30,6 +30,9 @@ _ColdLaneLayout = tuple[
 ]
 _COLD_BEAM_WIDTH = 256
 _COLD_BEAM_TRANSITION_LIMIT = 2_000_000
+_BOUNDARY_REPAIR_WINDOW = 32
+_BOUNDARY_REPAIR_ATTEMPTS = 64
+_BOUNDARY_REPAIR_CORE_EDGE = 3
 
 
 class TokenizerLike(Protocol):
@@ -59,6 +62,8 @@ class CanonicalPrefix:
     sha256: str                    # 前缀指纹
     gsm_indices: tuple[int, ...]   # 来源语料行号
     gsm_hashes: tuple[str, ...]    # 来源语料 hash
+    boundary_repairs: tuple[dict[str, Any], ...] = ()
+    marker_tokens: int = 0         # 首个语料前的确定性 group marker 长度
 
 
 @dataclass(frozen=True)
@@ -86,9 +91,16 @@ class RequestPlan:
     watermark_before: int = 0      # 模拟：请求到达前缓存水位
     theoretical_hit_tokens: int = 0  # 模拟：理论命中 token 数
     watermark_after: int = 0       # 模拟：请求后缓存水位
+    suffix_padding_tokens: int = 0
+    boundary_repairs: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        row = asdict(self)
+        if not self.boundary_repairs:
+            row.pop("boundary_repairs")
+        if not self.suffix_padding_tokens:
+            row.pop("suffix_padding_tokens")
+        return row
 
 
 @dataclass(frozen=True)
@@ -120,33 +132,166 @@ class SolveResult:
     trajectory_issues: tuple[str, ...] = () # 无法完全满足平滑轨迹时的诊断
 
 
-def normalize_question(value: str) -> str:
-    """规范化题干：合并空白、去首尾空格。"""
-    return " ".join(value.strip().split())
+def _message_text(message: dict, index: int | None = None) -> str:
+    """Extract ``role`` and string ``content`` from one OpenAI-style message."""
+    content = message.get("content")
+    if not isinstance(content, str):
+        where = f" at index {index}" if index is not None else ""
+        raise TypeError(
+            f"message object{where} must have a string 'content' field, "
+            f"got {type(content).__name__}"
+        )
+    role = message.get("role")
+    if isinstance(role, str) and role:
+        return f"{role}: {content}"
+    return content
+
+
+def normalize_question(value: Any) -> str:
+    """规范化语料文本：支持纯文本、消息列表和单条消息。
+
+    - ``str``: 保持原有行为（合并空白、去首尾空格）。
+    - ``list`` / ``tuple``: 逐项提取文本后拼接；字符串原样保留，
+      ``{"role": ..., "content": ...}`` 消息保留 ``role: content``，
+      项之间用空行分隔。
+    - ``dict``: 取 ``role: content``（无 role 时只取 content）。
+
+    其它类型抛 ``TypeError``，由 :func:`load_gsm8k` 转为可读的语料校验错误。
+    """
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, dict):
+        text = _message_text(value)
+    elif isinstance(value, (list, tuple)):
+        parts: list[str] = []
+        for index, item in enumerate(value):
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(_message_text(item, index))
+            else:
+                raise TypeError(
+                    "corpus field list items must be strings or message "
+                    f"objects, got {type(item).__name__} at index {index}"
+                )
+        text = "\n\n".join(parts)
+    else:
+        raise TypeError(
+            "corpus field must be a string, a message list, or a message "
+            f"object, got {type(value).__name__}"
+        )
+    return " ".join(text.strip().split())
+
+
+_PARQUET_SUFFIXES = frozenset({".parquet", ".pq"})
+_PARQUET_BATCH_SIZE = 16
+
+
+def _decode_parquet_cell(value: Any, location: str = "parquet cell") -> Any:
+    """解码 parquet 中以字符串存储的 JSON 数组/对象。
+
+    MRCR 的 ``prompt`` 列在 parquet 中是 JSON 字符串；若不解析，消息结构会被
+    当成普通 JSON 文本拼进语料，``role`` 和 ``content`` 都无法按字段处理。
+    非法 JSON 保留为普通文本，但必须记录带行号的告警，避免静默损坏 MRCR。
+    """
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip()
+    if not stripped.startswith(("[", "{")):
+        return value
+    try:
+        decoded = json.loads(value)
+    except json.JSONDecodeError as exc:
+        logger.warning(
+            "[gen] %s looks like JSON but is malformed (%s at char %d); "
+            "preserving it as plain text",
+            location, exc.msg, exc.pos,
+        )
+        return value
+    return decoded if isinstance(decoded, (list, dict)) else value
+
+
+def _parquet_field_values(path: Path, field: str) -> Iterable[Any]:
+    """按批流式读取 parquet 的一列，避免一次性载入整个大文件。"""
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise ScenarioValidationError(
+            "pyarrow is required to read parquet corpora; "
+            "install it with 'pip install pyarrow'"
+        ) from exc
+    try:
+        parquet = pq.ParquetFile(path)
+    except Exception as exc:
+        raise ScenarioValidationError(f"cannot read parquet corpus {path}: {exc}") from exc
+    available = parquet.schema_arrow.names
+    if field not in available:
+        raise ScenarioValidationError(
+            f"parquet corpus {path} has no field {field!r}; "
+            f"available fields: {', '.join(available)}"
+        )
+    row_index = 0
+    for batch in parquet.iter_batches(columns=[field], batch_size=_PARQUET_BATCH_SIZE):
+        for value in batch.column(0).to_pylist():
+            location = f"{path} row {row_index}"
+            row_index += 1
+            yield _decode_parquet_cell(value, location)
 
 
 def load_gsm8k(path: Path, field: str = "question") -> list[GSMRecord]:
-    """逐行读取 GSM8K JSONL 语料并构造 GSMRecord 列表，校验空内容。"""
-    logger.info("[gen] load_gsm8k path=%s field=%s", path, field)
+    """读取 JSONL 或 Parquet 语料并构造 GSMRecord 列表，校验空内容。
+
+    - ``.parquet`` / ``.pq``：按 ``field`` 列流式读取，行号从 0 开始；
+      若单元格是 JSON 编码的消息数组/对象（如 MRCR 的 ``prompt``），
+      会自动解码后交给 :func:`normalize_question`。
+    - 其它后缀：按 JSONL 逐行读取，每行须包含 ``field``。
+    """
+    parquet_input = path.suffix.lower() in _PARQUET_SUFFIXES
+    logger.info(
+        "[gen] load_gsm8k path=%s field=%s format=%s",
+        path, field, "parquet" if parquet_input else "jsonl",
+    )
+    if parquet_input:
+        items: Iterable[Any] = _parquet_field_values(path, field)
+        kind = "row"
+    else:
+        try:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError as exc:
+            raise ScenarioValidationError(f"cannot read corpus {path}: {exc}") from exc
+        logger.info("[gen] load_gsm8k lines=%d", len(lines))
+        items = lines
+        kind = "line"
     records: list[GSMRecord] = []
     try:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
-    except OSError as exc:
-        raise ScenarioValidationError(f"cannot read GSM8K {path}: {exc}") from exc
-    logger.info("[gen] load_gsm8k lines=%d", len(lines))
-    for line_index, line in enumerate(lines):
-        try:
-            raw = json.loads(line)
-            question = normalize_question(raw[field])
-        except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
-            raise ScenarioValidationError(f"GSM8K line {line_index} is invalid: {exc}") from exc
-        if not question:
-            raise ScenarioValidationError(f"GSM8K line {line_index} has empty {field}")
-        digest = hashlib.sha256(question.encode("utf-8")).hexdigest()
-        records.append(GSMRecord(line_index, question, digest))
+        for index, item in enumerate(items):
+            try:
+                value = item if parquet_input else json.loads(item)[field]
+                question = normalize_question(value)
+            except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
+                raise ScenarioValidationError(
+                    f"{path.name} {kind} {index} is invalid: {exc}"
+                ) from exc
+            if not question:
+                raise ScenarioValidationError(
+                    f"{path.name} {kind} {index} has empty {field}"
+                )
+            digest = hashlib.sha256(question.encode("utf-8")).hexdigest()
+            records.append(GSMRecord(index, question, digest))
+    except ScenarioValidationError:
+        raise
+    except Exception as exc:
+        if parquet_input:
+            raise ScenarioValidationError(
+                f"cannot read parquet corpus {path}: {exc}"
+            ) from exc
+        raise
     if not records:
-        raise ScenarioValidationError("GSM8K corpus is empty")
-    logger.info("[gen] load_gsm8k records=%d first_line_index=%d first_sha256=%s", len(records), records[0].line_index, records[0].question_sha256)
+        raise ScenarioValidationError("corpus is empty")
+    logger.info(
+        "[gen] load_gsm8k records=%d first_index=%d first_sha256=%s",
+        len(records), records[0].line_index, records[0].question_sha256,
+    )
     return records
 
 
@@ -1356,6 +1501,9 @@ def build_unique_seed(tokenizer: TokenizerLike | None, safe_ids: Sequence[int], 
     round-trip，则换 nonce 重试。
     """
     logger.info("[gen] build_unique_seed request_id=%s seed_length=%d random_seed=%d safe_ids=%d exclude=%d", request_id, seed_length, random_seed, len(safe_ids), len(exclude) if exclude else 0)
+    # seed_length=0 表示显式关闭 seed（100% 整 prompt 共享模式）。
+    if seed_length == 0:
+        return ()
     if seed_length < 1 or len(safe_ids) < 2:
         raise ArtifactValidationError("seed generation requires positive length and at least two safe tokens")
     used = exclude if exclude is not None else set()
@@ -1419,7 +1567,134 @@ def _repeat_tokens(
     raise ArtifactValidationError("cannot build tokens from empty GSM8K records")
 
 
-def build_canonical_prefixes(tokenizer: TokenizerLike, group_sources: dict[str, Sequence[GSMRecord]], max_lengths: dict[str, int], block_size: int) -> dict[str, CanonicalPrefix]:
+def _round_trip_tokens(tokenizer: TokenizerLike, tokens: Sequence[int]) -> tuple[str, bool]:
+    """Check token identity, including valid literal U+FFFD in source text."""
+    text = tokenizer.decode(tokens, skip_special_tokens=False)
+    return text, tokenizer.encode(text, add_special_tokens=False) == list(tokens)
+
+
+def _boundary_repair_shapes(max_removed: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Partition edge-replacement (head, tail) pairs into core UTF-8 shapes and wider cuts."""
+    core: list[tuple[int, int]] = []
+    extended: list[tuple[int, int]] = []
+    for removed in range(1, max_removed + 1):
+        for head in [0, removed, *range(1, removed)]:
+            tail = removed - head
+            if head <= _BOUNDARY_REPAIR_CORE_EDGE and tail <= _BOUNDARY_REPAIR_CORE_EDGE:
+                core.append((head, tail))
+            else:
+                extended.append((head, tail))
+    return core, extended
+
+
+def _boundary_repair_candidates(
+    body: list[int], safe_ids: Sequence[int],
+) -> Iterable[tuple[list[int], int, int, int]]:
+    """Yield deterministic, length-preserving edge replacements lazily."""
+    padding_ids = list(dict.fromkeys(safe_ids))[:4]
+    max_removed = min(_BOUNDARY_REPAIR_WINDOW, len(body))
+    core, extended = _boundary_repair_shapes(max_removed)
+    seen: set[tuple[int, ...]] = set()
+    for shapes in (core, extended):
+        for padding_id in padding_ids:
+            for head, tail in shapes:
+                retained = body[head:len(body) - tail] if tail else body[head:]
+                candidate = [padding_id] * head + retained + [padding_id] * tail
+                key = tuple(candidate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                yield candidate, head, tail, padding_id
+
+
+def _repair_token_segment(
+    tokenizer: TokenizerLike,
+    frozen_prefix: Sequence[int],
+    segment: Sequence[int],
+    safe_ids: Sequence[int],
+    region: str,
+    *,
+    error_cls: type[ArtifactValidationError] = ArtifactValidationError,
+) -> tuple[list[int], str, dict[str, Any]]:
+    """Repair only segment edges under a fixed trial budget.
+
+    A previous canonical cut may leave continuation-byte tokens at the next
+    segment's start, so both edges are considered. The frozen prefix and total
+    token count never change. Every candidate is checked in its full context.
+    """
+    if not list(dict.fromkeys(safe_ids)):
+        raise ArtifactValidationError(f"boundary repair for {region} requires at least one boundary-safe token")
+    prefix = list(frozen_prefix)
+    body = list(segment)
+    attempts = 0
+    candidates = itertools.islice(_boundary_repair_candidates(body, safe_ids), _BOUNDARY_REPAIR_ATTEMPTS)
+    for attempts, (repaired, head, tail, padding_id) in enumerate(candidates, 1):
+        text, stable = _round_trip_tokens(tokenizer, prefix + repaired)
+        if stable:
+            detail = {
+                "region": region,
+                "start_token": len(prefix),
+                "end_token": len(prefix) + len(body),
+                "removed_head_tokens": head,
+                "removed_tail_tokens": tail,
+                "padding_tokens": head + tail,
+                "padding_token_id": padding_id,
+                "attempts": attempts,
+            }
+            logger.info(
+                "[gen] boundary repair region=%s start=%d end=%d "
+                "removed_head=%d removed_tail=%d padding=%d attempts=%d",
+                region, len(prefix), len(prefix) + len(body),
+                head, tail, head + tail, attempts,
+            )
+            return repaired, text, detail
+    raise error_cls(
+        f"unable to repair {region} token boundary at {len(prefix) + len(body)} "
+        f"without changing fixed prefix/length; attempts={attempts}, "
+        f"window={_BOUNDARY_REPAIR_WINDOW}"
+    )
+
+
+def _repair_canonical_boundaries(
+    tokenizer: TokenizerLike,
+    tokens: list[int],
+    boundaries: Sequence[int],
+    safe_ids: Sequence[int] | None,
+    group: str,
+) -> tuple[list[int], str, tuple[dict[str, Any], ...]]:
+    """Freeze verified cuts in ascending order on a single group master."""
+    repaired = list(tokens)
+    previous = 0
+    repairs = []
+    text = ""
+    for boundary in sorted(set(boundaries) | {len(tokens)}):
+        if not 0 <= boundary <= len(tokens):
+            raise ArtifactValidationError(f"invalid canonical prefix boundary {boundary} for {group}")
+        if not boundary:
+            continue
+        text, stable = _round_trip_tokens(tokenizer, repaired[:boundary])
+        if not stable:
+            if safe_ids is None:
+                safe_ids = find_boundary_safe_token_ids(tokenizer, 2)
+            segment, text, detail = _repair_token_segment(
+                tokenizer, repaired[:previous], repaired[previous:boundary],
+                safe_ids, f"canonical:{group}",
+            )
+            repaired[previous:boundary] = segment
+            repairs.append(detail)
+        previous = boundary
+    return repaired, text, tuple(repairs)
+
+
+def build_canonical_prefixes(
+    tokenizer: TokenizerLike,
+    group_sources: dict[str, Sequence[GSMRecord]],
+    max_lengths: dict[str, int],
+    block_size: int,
+    *,
+    prefix_lengths: dict[str, Sequence[int]] | None = None,
+    safe_ids: Sequence[int] | None = None,
+) -> dict[str, CanonicalPrefix]:
     """为每个 Prefix Group 构造 canonical 前缀（语料重复拼接至组内最大共享长度）。
 
     各组的首个 block 必须互不相同，否则无法区分组；冲突时用确定性组标记兜底。
@@ -1431,15 +1706,23 @@ def build_canonical_prefixes(tokenizer: TokenizerLike, group_sources: dict[str, 
         source_records = list(group_sources[group])
         if not source_records:
             raise ArtifactValidationError(f"canonical prefix source is empty for {group}")
-        selected: tuple[list[int], tuple[int, ...], tuple[str, ...]] | None = None
+        selected: tuple[list[int], tuple[int, ...], tuple[str, ...], str] | None = None
+        marker_tokens = 0
+        boundaries = list(prefix_lengths[group]) if prefix_lengths is not None else [max_lengths[group]]
+        boundaries.append(block_size)
+        repairs: tuple[dict[str, Any], ...] = ()
         # 尝试不同旋转起点，找到首个 block 不与其他组冲突的版本。
         for offset in range(len(source_records)):
             rotated = source_records[offset:] + source_records[:offset]
             candidate_tokens, candidate_indices, candidate_hashes = _repeat_tokens(
                 rotated, tokenizer, max(max_lengths[group], block_size)
             )
+            candidate_tokens, candidate_text, candidate_repairs = _repair_canonical_boundaries(
+                tokenizer, candidate_tokens, boundaries, safe_ids, group,
+            )
             if tuple(candidate_tokens[:block_size]) not in first_blocks:
-                selected = candidate_tokens, candidate_indices, candidate_hashes
+                selected = candidate_tokens, candidate_indices, candidate_hashes, candidate_text
+                repairs = candidate_repairs
                 logger.info("[gen] build_canonical_prefixes group=%s accepted rotation offset=%d", group, offset)
                 break
         if selected is None:
@@ -1448,23 +1731,26 @@ def build_canonical_prefixes(tokenizer: TokenizerLike, group_sources: dict[str, 
             # so one bad override cannot abort the whole dataset generation.
             logger.info("[gen] build_canonical_prefixes group=%s all rotations collide -> adding deterministic marker", group)
             marker = tokenizer.encode(f"{group_position} prefix-cache-group-{group} ", add_special_tokens=False)
+            marker_tokens = len(marker)
             source_tokens, source_indices, source_hashes = _repeat_tokens(
                 source_records, tokenizer, max(max_lengths[group], block_size)
             )
             token_ids = marker + source_tokens
-            selected = token_ids, source_indices, source_hashes
+            token_ids, text, repairs = _repair_canonical_boundaries(
+                tokenizer, token_ids, boundaries, safe_ids, group,
+            )
+            selected = token_ids, source_indices, source_hashes, text
             if tuple(token_ids[:block_size]) in first_blocks:
                 raise ArtifactValidationError(f"canonical prefixes collide in first block for {group} after deterministic fallback")
-        token_ids, indices, hashes = selected
+        token_ids, indices, hashes, text = selected
         first_block = tuple(token_ids[:block_size])
         first_blocks.add(first_block)
-        text = tokenizer.decode(token_ids, skip_special_tokens=False)
-        actual = tokenizer.encode(text, add_special_tokens=False)
-        # 校验前缀 decode/re-encode 后不变（round-trip 安全）。
-        if actual[:max_lengths[group]] != token_ids[:max_lengths[group]]:
-            raise ArtifactValidationError(f"canonical prefix does not round-trip for {group}")
+        # All requested cuts and the complete master were already validated.
         digest = hashlib.sha256(bytes(str(token_ids), "utf-8")).hexdigest()
-        result[group] = CanonicalPrefix(group, text, tuple(token_ids), digest, indices, hashes)
+        result[group] = CanonicalPrefix(
+            group, text, tuple(token_ids), digest, indices, hashes,
+            marker_tokens=marker_tokens, boundary_repairs=repairs,
+        )
         logger.info("[gen] build_canonical_prefixes group=%s tokens=%d text_len=%d sha256=%s source_count=%d source_preview=%s (first 5)", group, len(token_ids), len(text), digest, len(indices), indices[:5])
     return result
 
@@ -1477,22 +1763,62 @@ def build_prompt(
     suffix_records: Sequence[GSMRecord],
     target_tokens: int,
     token_cache: CorpusTokenCache | None = None,
+    source_case_tokens: Sequence[int] | None = None,
+    *,
+    safe_ids: Sequence[int] | None = None,
+    boundary_repairs: list[dict[str, Any]] | None = None,
 ) -> tuple[str, tuple[int, ...], tuple[int, ...], tuple[str, ...]]:
     """按 共享前缀 + 唯一seed + 自然后缀 拼接出目标长度的 prompt 文本。
+
+    source_case_tokens 提供时（corpus.suffix_mode=source_tail），自然后缀取该
+    token 序列的最后 suffix_len 个 token，使 prompt 以这条语料原本的结尾
+    （通常是最后一条任务/问题）收尾；要求该语料同时覆盖共享前缀与后缀，
+    避免前缀与后缀在语料内重叠。
 
     返回 (文本, 实际token, 后缀来源索引, 后缀来源hash)，并校验 round-trip。
     token_cache 按 tokenizer 实例隔离；实例存活期间不可修改其分词配置。
     """
-    logger.info("[gen] build_prompt group=%s shared_prefix_tokens=%d seed_len=%d target_tokens=%d suffix_records=%d", canonical.group_id, shared_prefix_tokens, len(seed), target_tokens, len(suffix_records))
+    logger.info("[gen] build_prompt group=%s shared_prefix_tokens=%d seed_len=%d target_tokens=%d suffix_records=%d source_case=%s", canonical.group_id, shared_prefix_tokens, len(seed), target_tokens, len(suffix_records), len(source_case_tokens) if source_case_tokens is not None else None)
     suffix_len = target_tokens - shared_prefix_tokens - len(seed)
     logger.info("[gen] build_prompt suffix_len=%d", suffix_len)
     if suffix_len < 0:
         raise ArtifactValidationError("prefix and seed exceed target input length")
-    suffix, indices, hashes = _repeat_tokens(suffix_records, tokenizer, suffix_len, token_cache) if suffix_len else ([], (), ())
+    if source_case_tokens is not None:
+        if canonical.marker_tokens:
+            raise ArtifactValidationError(
+                "corpus.suffix_mode=source_tail cannot use a canonical prefix "
+                "with a deterministic group marker; select a distinct source case per group"
+            )
+        case_len = len(source_case_tokens)
+        if shared_prefix_tokens + suffix_len > case_len:
+            raise ArtifactValidationError(
+                "corpus.suffix_mode=source_tail requires the source case to cover "
+                f"prefix+suffix ({shared_prefix_tokens}+{suffix_len}={shared_prefix_tokens + suffix_len} tokens); "
+                f"the selected case has only {case_len} tokens"
+            )
+        suffix = list(source_case_tokens[case_len - suffix_len:]) if suffix_len else []
+        indices = canonical.gsm_indices[:1] if suffix_len else ()
+        hashes = canonical.gsm_hashes[:1] if suffix_len else ()
+        logger.info("[gen] build_prompt source_tail case_len=%d suffix_len=%d suffix_source=%s", case_len, len(suffix), indices[:1])
+    else:
+        suffix, indices, hashes = _repeat_tokens(suffix_records, tokenizer, suffix_len, token_cache) if suffix_len else ([], (), ())
     expected = list(canonical.token_ids[:shared_prefix_tokens]) + list(seed) + suffix
     text = tokenizer.decode(expected, skip_special_tokens=False)
     actual = tokenizer.encode(text, add_special_tokens=False)
     logger.info("[gen] build_prompt group=%s expected_tokens=%d actual_tokens=%d text_len=%d suffix_indices=%d", canonical.group_id, len(expected), len(actual), len(text), len(indices))
     if actual != expected:
-        raise PromptRoundTripError("prompt token layout changed after decode/re-encode")
+        fixed = list(canonical.token_ids[:shared_prefix_tokens]) + list(seed)
+        # Keep the existing seed retry for a prefix/seed junction failure.
+        # A stable fixed part lets us repair a bad suffix without changing seed.
+        if not suffix or not _round_trip_tokens(tokenizer, fixed)[1]:
+            raise PromptRoundTripError("prompt token layout changed after decode/re-encode")
+        if safe_ids is None:
+            safe_ids = find_boundary_safe_token_ids(tokenizer, 2)
+        repaired, text, detail = _repair_token_segment(
+            tokenizer, fixed, suffix, safe_ids, "suffix",
+            error_cls=PromptRoundTripError,
+        )
+        actual = fixed + repaired
+        if boundary_repairs is not None:
+            boundary_repairs.append(detail)
     return text, tuple(actual), indices, hashes

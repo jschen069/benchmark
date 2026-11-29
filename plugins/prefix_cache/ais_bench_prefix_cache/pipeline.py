@@ -12,7 +12,7 @@ from typing import Any, Callable, Sequence
 
 from . import __version__
 from .artifacts import ArtifactPaths, artifact_paths, sha256_file, validate_artifacts, write_json, write_jsonl
-from .errors import ArtifactValidationError, PromptRoundTripError
+from .errors import ArtifactValidationError, PromptRoundTripError, ScenarioValidationError
 from .generation import (
     CanonicalPrefix,
     CorpusTokenCache,
@@ -146,14 +146,17 @@ def _build_prompt_with_seed_retry(
     seed_length: int,
     random_seed: int,
     token_cache: CorpusTokenCache | None = None,
+    source_case_tokens: Sequence[int] | None = None,
+    boundary_repairs: list[dict[str, Any]] | None = None,
 ):
     """构造 prompt；若 round-trip 失败则换一个唯一 seed 重试，最多 64 次。"""
-    logger.info("[prepare] _build_prompt_with_seed_retry request_id=%s prefix_len=%d target_tokens=%d seed_length=%d random_seed=%d rotated_pool=%d", request_id, prefix_len, target_tokens, seed_length, random_seed, len(rotated_pool))
+    logger.info("[prepare] _build_prompt_with_seed_retry request_id=%s prefix_len=%d target_tokens=%d seed_length=%d random_seed=%d rotated_pool=%d source_case=%s", request_id, prefix_len, target_tokens, seed_length, random_seed, len(rotated_pool), len(source_case_tokens) if source_case_tokens is not None else None)
     for attempt in range(64):
         try:
             result = build_prompt(
                 tokenizer, canonical, prefix_len, seeds[request_id], rotated_pool,
-                target_tokens, token_cache,
+                target_tokens, token_cache, source_case_tokens,
+                safe_ids=safe_ids, boundary_repairs=boundary_repairs,
             )
             logger.info("[prepare] _build_prompt_with_seed_retry request_id=%s attempt=%d ok", request_id, attempt)
             return result
@@ -302,6 +305,54 @@ def _build_request_seed_material(
     return request_ids, request_random_seeds, seeds
 
 
+def _source_case_tokens_by_group(
+    tokenizer: Any,
+    canonical: dict[str, CanonicalPrefix],
+    group_pools: dict[str, list[GSMRecord]],
+) -> dict[str, tuple[int, ...]]:
+    """Tokenize the single corpus case backing each group's canonical prefix.
+
+    ``corpus.suffix_mode=source_tail`` reuses this case's trailing tokens as the
+    natural suffix, so every prompt ends with the case's original ending
+    (typically a concrete task/question) instead of a mid-document truncation.
+    """
+    result: dict[str, tuple[int, ...]] = {}
+    for group, prefix in canonical.items():
+        if prefix.marker_tokens:
+            raise ScenarioValidationError(
+                f"corpus.suffix_mode=source_tail is incompatible with {group}'s "
+                "deterministic group-marker fallback: the canonical prefix no longer "
+                "starts at the source case's first token; select a distinct source case per group"
+            )
+        if len(prefix.gsm_indices) != 1:
+            raise ScenarioValidationError(
+                f"corpus.suffix_mode=source_tail requires {group}'s canonical prefix to "
+                f"come from a single case, but it was built from {len(prefix.gsm_indices)} "
+                "records; select exactly one long corpus row (corpus.selection mode "
+                "'indices' or 'question_sha256' with a single value)"
+            )
+        line_index = prefix.gsm_indices[0]
+        record = next(
+            (item for item in group_pools[group] if item.line_index == line_index), None,
+        )
+        if record is None:
+            raise ArtifactValidationError(
+                f"cannot locate source case {line_index} for {group} suffix"
+            )
+        token_ids = tuple(tokenizer.encode(record.question, add_special_tokens=False))
+        overlap = min(len(prefix.token_ids), len(token_ids))
+        if prefix.token_ids[:overlap] != token_ids[:overlap]:
+            raise ArtifactValidationError(
+                f"canonical prefix for {group} does not start with source case {line_index}"
+            )
+        result[group] = token_ids
+        logger.info(
+            "[prepare] source_case_tokens group=%s line_index=%d tokens=%d",
+            group, line_index, len(token_ids),
+        )
+    return result
+
+
 def _generate_request_plans(
     tokenizer: Any,
     canonical: dict[str, CanonicalPrefix],
@@ -318,6 +369,7 @@ def _generate_request_plans(
     safe_ids: list[int],
     seed_length: int,
     progress: Callable[[int, int], None] | None,
+    source_case_tokens: dict[str, tuple[int, ...]] | None = None,
 ) -> tuple[list[RequestPlan], CorpusTokenCache]:
     """Construct every prompt and its immutable request plan."""
     count = len(request_ids)
@@ -339,18 +391,27 @@ def _generate_request_plans(
             "[prepare] build plan index=%d request_id=%s group=%s occurrence=%d prefix_len=%d pool_size=%d rotation_offset=%d",
             index, request_id, group, occurrence, prefix_len, len(pool), rotation_offset,
         )
+        repairs = [
+            dict(detail) for detail in canonical[group].boundary_repairs
+            if detail["start_token"] < prefix_len
+        ]
         text, tokens, suffix_indices, suffix_hashes = _build_prompt_with_seed_retry(
             tokenizer, canonical[group], prefix_len, seeds, request_id,
             rotated_pool, input_lengths[index], safe_ids, seed_length,
             request_random_seeds[request_id], corpus_token_cache,
+            source_case_tokens=source_case_tokens.get(group) if source_case_tokens is not None else None,
+            boundary_repairs=repairs,
         )
+        suffix_padding = sum(detail["padding_tokens"] for detail in repairs if detail["region"] == "suffix")
         seed_hash = hashlib.sha256(str(seeds[request_id]).encode()).hexdigest()
         plan = RequestPlan(
             request_id, index, group, occurrence, ranks[index], lanes[index],
             input_lengths[index], len(tokens), output_lengths[index], prefix_len,
-            seed_length, len(tokens) - prefix_len - seed_length, text, "none",
+            seed_length, len(tokens) - prefix_len - seed_length - suffix_padding, text, "none",
             suffix_indices, suffix_hashes, canonical[group].sha256, seed_hash,
             request_random_seed=request_random_seeds[request_id],
+            suffix_padding_tokens=suffix_padding,
+            boundary_repairs=tuple(repairs),
         )
         plans.append(plan)
         logger.info(
@@ -388,8 +449,18 @@ def _build_warmup_plan(
     safe_ids: list[int],
     seed_length: int,
     seed: int,
+    input_lengths: list[int],
+    groups: list[str],
+    group_pools: dict[str, list[Any]],
 ) -> list[dict[str, Any]]:
-    """Build one non-statistical warmup request for every group and DP rank."""
+    """Build one non-statistical warmup request for every group and DP rank.
+
+    Warmup uses the same total token length as the longest formal request of the
+    group (shared prefix + seed + natural suffix), not just the shared prefix.
+    This matters for vLLM's last-block rule: a prompt that ends exactly on a
+    block boundary does not cache its last complete block.  Keeping the natural
+    suffix in warmup makes the last shared block non-terminal, so it is cached.
+    """
     if scenario.cache_mode != "warmup":
         return []
 
@@ -403,13 +474,21 @@ def _build_warmup_plan(
         safe_ids, warm_ids, seed_length, seed + 6, tokenizer,
     )
     logger.info("[prepare] warmup seed_count=%d seed_preview=%s (first 8 tokens of first 5 requests)", len(warm_seeds), {key: warm_seeds[key][:8] for key in warm_ids[:5]})
+    group_targets = {
+        group: max(
+            (length for index, length in enumerate(input_lengths) if groups[index] == group),
+            default=max_by_group[group] + seed_length,
+        )
+        for group in canonical
+    }
     warmup_plan: list[dict[str, Any]] = []
     for group in sorted(canonical):
         for rank in range(scenario.dp_size):
             request_id = f"warmup:{group}:{rank}"
+            target_tokens = max(group_targets[group], max_by_group[group] + seed_length)
             prompt, tokens, _, _ = _build_prompt_with_seed_retry(
                 tokenizer, canonical[group], max_by_group[group], warm_seeds,
-                request_id, [], max_by_group[group] + seed_length,
+                request_id, group_pools[group], target_tokens,
                 safe_ids, seed_length, seed + 6,
             )
             warmup_plan.append({
@@ -524,6 +603,7 @@ def _build_prepared_manifest(
     configured_api_key = bool(manifest_effective["service"].pop("api_key", ""))
     manifest_effective["service"]["api_key_configured"] = configured_api_key
     logger.info("[prepare] configured_api_key=%s", configured_api_key)
+    row_seed_tokens = theory.rows[0].seed_tokens if theory.rows else 0
     return {
         "schema_version": "1.0",
         "plugin_version": __version__,
@@ -572,6 +652,7 @@ def _build_prepared_manifest(
                 "reachable_min": solve.group_reachability[group]["min_reachable_rate"],
                 "reachable_max": solve.group_reachability[group]["max_reachable_rate"],
                 "theoretical_hit_rate": theory.group_stats[group]["hit_rate"],
+                **({"boundary_repairs": list(item.boundary_repairs)} if item.boundary_repairs else {}),
             }
             for group, item in canonical.items()
         },
@@ -584,10 +665,10 @@ def _build_prepared_manifest(
             "plan": warmup_plan,
         },
         "divergence": {
-            "strategy": "globally_unique_seed_block",
-            "unique_request_blocks": len({row.seed_sha256 for row in theory.rows}),
+            "strategy": "globally_unique_seed_block" if row_seed_tokens else "none_full_prompt_shared",
+            "unique_request_blocks": len({row.seed_sha256 for row in theory.rows}) if row_seed_tokens else 1,
             "request_count": len(input_lengths),
-            "collision_status": "pass",
+            "collision_status": "pass" if row_seed_tokens else "disabled",
         },
         "artifacts": {
             "full": {
@@ -697,20 +778,33 @@ def prepare_scenario(
         solve.effective_hit_rate, solve.min_reachable_rate, solve.max_reachable_rate,
         solve.target_reachable, solve.adjusted, solve.reason,
     )
-    max_by_group = {group: max((prefix for prefix, current in zip(solve.shared_prefix_tokens, groups) if current == group), default=0) for group in sorted(set(groups))}
+    prefix_lengths: dict[str, set[int]] = {}
+    for group, prefix in zip(groups, solve.shared_prefix_tokens):
+        prefix_lengths.setdefault(group, set()).add(prefix)
+    max_by_group = {group: max(lengths) for group, lengths in prefix_lengths.items()}
     group_sources: dict[str, Sequence[GSMRecord]] = {
         group: group_pools[group] for group in sorted(set(groups))
     }
     logger.info(
-        "[prepare] max_by_group=%s group_sources sizes=%s",
+        "[prepare] max_by_group=%s group_sources sizes=%s suffix_mode=%s",
         max_by_group, {group: len(pool) for group, pool in group_sources.items()},
+        corpus_cfg.get("suffix_mode", "records"),
     )
     # 阶段6：加载 tokenizer，为每个组构造 canonical 前缀并选出边界安全的 seed token。
     tokenizer = (tokenizer_loader or _tokenizer_loader)(scenario)
     logger.info("[prepare] tokenizer=%s vocab_size=%d", f"{tokenizer.__class__.__module__}.{tokenizer.__class__.__qualname__}", len(tokenizer))
-    canonical = build_canonical_prefixes(tokenizer, group_sources, max_by_group, scenario.block_size)
-    logger.info("[prepare] canonical=%s", {group: {"sha256": item.sha256, "tokens": len(item.token_ids), "source_count": len(item.gsm_indices), "source_preview": item.gsm_indices[:5]} for group, item in canonical.items()})
     safe_ids = find_boundary_safe_token_ids(tokenizer, max(2, min(64, len(tokenizer))))
+    canonical = build_canonical_prefixes(
+        tokenizer, group_sources, max_by_group, scenario.block_size,
+        prefix_lengths={group: sorted(lengths) for group, lengths in prefix_lengths.items()},
+        safe_ids=safe_ids,
+    )
+    logger.info("[prepare] canonical=%s", {group: {"sha256": item.sha256, "tokens": len(item.token_ids), "source_count": len(item.gsm_indices), "source_preview": item.gsm_indices[:5], "boundary_repairs": len(item.boundary_repairs)} for group, item in canonical.items()})
+    source_case_tokens = (
+        _source_case_tokens_by_group(tokenizer, canonical, group_pools)
+        if corpus_cfg.get("suffix_mode") == "source_tail"
+        else None
+    )
     logger.info("[prepare] safe_ids count=%d safe_ids=%s", len(safe_ids), safe_ids)
     # 阶段7：为每条请求生成唯一 seed，再按 shared_prefix + seed + 自然后缀拼 prompt。
     request_ids, request_random_seeds, seeds = _build_request_seed_material(
@@ -719,7 +813,7 @@ def prepare_scenario(
     plans, corpus_token_cache = _generate_request_plans(
         tokenizer, canonical, group_pools, solve, groups, ranks, lanes,
         input_lengths, output_lengths, request_ids, request_random_seeds,
-        seeds, safe_ids, seed_length, progress,
+        seeds, safe_ids, seed_length, progress, source_case_tokens,
     )
     warm_watermarks = max_by_group if scenario.cache_mode == "warmup" else None
     logger.info("[prepare] warm_watermarks=%s", warm_watermarks)
@@ -735,8 +829,8 @@ def prepare_scenario(
         row.to_dict() | {
             "theoretical_hit_rate": row.theoretical_hit_tokens / row.actual_input_tokens if row.actual_input_tokens else 0.0,
             "divergence_block_sha256": row.seed_sha256,
-            "divergence_unique": True,
-            "collision_status": "pass",
+            "divergence_unique": seed_length > 0,
+            "collision_status": "pass" if seed_length else "disabled",
         }
         for row in theory.rows
     ]
@@ -755,6 +849,7 @@ def prepare_scenario(
     warmup_plan = _build_warmup_plan(
         scenario, tokenizer, canonical, max_by_group,
         safe_ids, seed_length, seed,
+        input_lengths, groups, group_pools,
     )
     # 阶段10：生成告警（目标不可达 / 命中率偏差）并写 analysis.json。
     signed_difference_pp, absolute_difference_pp, warnings, validation_status = _prepare_validation(

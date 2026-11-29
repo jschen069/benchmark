@@ -15,7 +15,7 @@ _ALLOWED = {
     "": {"schema_version", "run", "tokenizer", "corpus", "requests", "output", "prefix_cache", "service", "validation", "aisbench", "multimodal"},
     "run": {"run_id", "random_seed", "output_dir", "overwrite"},
     "tokenizer": {"path", "block_size", "revision", "trust_remote_code"},
-    "corpus": {"path", "field", "selection"},
+    "corpus": {"path", "field", "selection", "suffix_mode"},
     "corpus.selection": {"mode", "values", "indices", "question_sha256"},
     "requests": {"count", "input_length", "output_length"},
     "requests.input_length": {"mode", "value", "values", "ranges", "min", "max", "mean", "std", "path"},
@@ -39,6 +39,7 @@ _MODES = {
     "input": {"fixed", "explicit", "range", "truncated_normal", "csv"},
     "output": {"fixed", "uniform", "truncated_normal", "csv"},
     "selection": {"random", "indices", "question_sha256", "mixed"},
+    "suffix": {"records", "source_tail"},
     "assignment": {"uniform", "zipf", "weights"},
     "order": {"sequential", "within_group_shuffle", "interleave", "global_shuffle", "input_len_asc"},
     "cache": {"cold", "warmup"},
@@ -70,6 +71,17 @@ def _positive(value: Any, path: str) -> int:
     """校验 value 是正整数（排除 bool），返回原值。"""
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ScenarioValidationError(f"{path} must be a positive integer")
+    return value
+
+
+def _non_negative(value: Any, path: str) -> int:
+    """校验 value 是非负整数（排除 bool），返回原值。
+
+    prefix_cache.seed_blocks / minimum_non_shared_length 允许为 0，
+    用于构造无 seed、无自然后缀的整 prompt 共享场景。
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ScenarioValidationError(f"{path} must be a non-negative integer")
     return value
 
 
@@ -284,9 +296,9 @@ def _validate_prefix_cache_settings(
     target = pc.get("target_hit_rate")
     if isinstance(target, bool) or not isinstance(target, (int, float)) or not 0 <= target <= 1:
         raise ScenarioValidationError("prefix_cache.target_hit_rate must be in [0, 1]")
-    pc["seed_blocks"] = _positive(pc.get("seed_blocks", 1), "prefix_cache.seed_blocks")
+    pc["seed_blocks"] = _non_negative(pc.get("seed_blocks", 1), "prefix_cache.seed_blocks")
     seed_tokens = tokenizer["block_size"] * pc["seed_blocks"]
-    pc["minimum_non_shared_length"] = _positive(
+    pc["minimum_non_shared_length"] = _non_negative(
         pc.get("minimum_non_shared_length", seed_tokens),
         "prefix_cache.minimum_non_shared_length",
     )
@@ -341,6 +353,25 @@ def _validate_prefix_cache_settings(
                 override["corpus_selection"],
                 _MODES["selection"],
                 f"prefix_cache.groups.overrides.{group_id}.corpus_selection",
+            )
+    # 100% 整 prompt 缓存模式：无 seed、无自然后缀，所有请求共享同一个
+    # 整块对齐的 prompt。输入长度固定即可；vLLM 对恰好整块结束的 prompt
+    # 不缓存最后一个完整块（L=4096、B=128 时实测只有 31/32 命中），因此
+    # 推荐使用 N*block_size + 1 的形式：最后一个完整块可被缓存，唯一未
+    # 命中的是 1 token 的不完整尾块，理论命中率 floor(L/B)*B/L ≈ 99.98%。
+    full_prompt_shared = pc["seed_blocks"] == 0 and pc["minimum_non_shared_length"] == 0
+    if full_prompt_shared and target == 1.0:
+        if input_cfg.get("mode") != "fixed":
+            raise ScenarioValidationError(
+                "100% full-prompt mode requires requests.input_length.mode='fixed'"
+            )
+        if int(input_cfg["value"]) <= tokenizer["block_size"]:
+            raise ScenarioValidationError(
+                "100% full-prompt mode requires input_length greater than one block"
+            )
+        if overrides:
+            raise ScenarioValidationError(
+                "100% full-prompt mode does not support prefix_cache.groups.overrides"
             )
     order = pc.setdefault("order", {"strategy": "interleave"})
     if order.get("strategy") not in _MODES["order"]:
@@ -439,6 +470,14 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     if isinstance(selection, dict):
         selection.setdefault("mode", "random")
     _mode(selection, _MODES["selection"], "corpus.selection")
+    # suffix_mode=source_tail 时，自然后缀取自共享前缀所来源的那条语料的结尾，
+    # 从而让 prompt 以该语料原本的任务/问题结尾（而不是截断的半句话）。
+    suffix_mode = corpus.get("suffix_mode", "records")
+    if suffix_mode not in _MODES["suffix"]:
+        raise ScenarioValidationError(
+            f"corpus.suffix_mode must be one of {sorted(_MODES['suffix'])}"
+        )
+    corpus["suffix_mode"] = suffix_mode
     count = _positive(requests.get("count"), "requests.count")
     input_cfg = _require_dict(input_cfg, "requests.input_length")
     output_cfg = _require_dict(output_cfg, "requests.output_length")
