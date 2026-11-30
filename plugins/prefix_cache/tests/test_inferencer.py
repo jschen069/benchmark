@@ -98,6 +98,7 @@ class PrefixCacheInferencerTest(unittest.TestCase):
                                 "dp_rank": 0,
                                 "lane_sequence": sequence,
                                 "input_length": input_length,
+                                "shared_prefix_tokens": 128,
                             },
                             None,
                             None,
@@ -119,6 +120,32 @@ class PrefixCacheInferencerTest(unittest.TestCase):
                 ("end", 2, 32),
             ],
         )
+
+    def test_no_shared_prefix_bypasses_lane_serialization(self):
+        module = _load_inferencer_module()
+        inferencer = module.PrefixCacheGenInferencer.__new__(
+            module.PrefixCacheGenInferencer
+        )
+        inferencer._lane_sequencer = module.LaneSequencer()
+        _FakeGenInferencer.events = []
+
+        async def exercise():
+            with patch.object(inferencer._lane_sequencer, "wait_turn") as wait_turn:
+                await inferencer.do_request(
+                    {
+                        "cache_mode": "cold",
+                        "group_id": "group-0",
+                        "dp_rank": 0,
+                        "lane_sequence": 9,
+                        "input_length": 4096,
+                        "shared_prefix_tokens": 0,
+                    },
+                    None,
+                    None,
+                )
+                wait_turn.assert_not_called()
+
+        asyncio.run(exercise())
 
 
 if __name__ == "__main__":

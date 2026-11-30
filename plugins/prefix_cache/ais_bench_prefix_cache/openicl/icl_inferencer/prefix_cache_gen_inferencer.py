@@ -84,13 +84,17 @@ class PrefixCacheGenInferencer(GenInferencer):
 
     async def do_request(self, data, token_bucket, session):
         # 仅 cold 模式需要串行：按 lane 放行，保证同组请求命中彼此写入的前缀缓存。
-        if data.get("cache_mode") != "cold":
+        # shared_prefix_tokens=0（纯 P）没有共享前缀，不存在 lane 顺序依赖，
+        # 必须跳过串行，否则 batch_size 配置会被逐 lane 串行完全抵消。
+        shared_prefix_tokens = int(data.get("shared_prefix_tokens") or 0)
+        if data.get("cache_mode") != "cold" or shared_prefix_tokens == 0:
             logger.debug(
-                "[aisbench-inferencer] request dispatch cache_mode=%s group_id=%s dp_rank=%s lane_sequence=%s serialized=false",
+                "[aisbench-inferencer] request dispatch cache_mode=%s group_id=%s dp_rank=%s lane_sequence=%s serialized=false shared_prefix_tokens=%d",
                 data.get("cache_mode"),
                 data.get("group_id"),
                 data.get("dp_rank"),
                 data.get("lane_sequence"),
+                shared_prefix_tokens,
             )
             result = await super().do_request(data, token_bucket, session)
             logger.debug(

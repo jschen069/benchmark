@@ -64,6 +64,9 @@ class PrefixCacheDataset(BaseDataset):
                 "group_id": audit["group_id"],
                 "lane_sequence": audit.get("lane_sequence"),
                 "cache_mode": mode,
+                # 纯 P（shared_prefix_tokens=0）没有 lane 顺序依赖，inferencer
+                # 可据此跳过 cold 模式的逐 lane 串行，否则 batch_size 会失效。
+                "shared_prefix_tokens": audit.get("shared_prefix_tokens", 0),
             }
             rows.append(row)
             logger.debug(
