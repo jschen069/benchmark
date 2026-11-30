@@ -27,7 +27,7 @@ _ALLOWED = {
     "prefix_cache.order": {"strategy"},
     "service": {"inference_url", "metrics_url", "reset_url", "model", "dp_size", "assume_empty_cache", "engine_label_map", "timeout_seconds", "api_key", "poll_interval_seconds"},
     "validation": {"target_warning_pp", "actual_warning_pp"},
-    "aisbench": {"config", "work_dir", "extra_args", "dataset", "model"},
+    "aisbench": {"config", "work_dir", "extra_args", "dataset", "model", "steady_state"},
     "aisbench.dataset": {"abbr", "input_columns", "output_column", "prompt_template", "pred_role"},
     "aisbench.model": {"abbr", "attr", "stream", "max_out_len", "retry", "batch_size", "generation_kwargs"},
     "multimodal": {"mmmu_parquet_dir", "scenarios"},
@@ -509,6 +509,9 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     validation.setdefault("target_warning_pp", 1.0)
     validation.setdefault("actual_warning_pp", 5.0)
     aisbench = _require_dict(data["aisbench"], "aisbench")
+    steady_state = aisbench.get("steady_state", False)
+    if not isinstance(steady_state, bool):
+        raise ScenarioValidationError("aisbench.steady_state must be a boolean")
     aisbench.setdefault("config", "./plugins/prefix_cache/config_examples/prefix_cache_perf.py")
     aisbench.setdefault("work_dir", "./outputs/default")
     aisbench.setdefault("extra_args", {})

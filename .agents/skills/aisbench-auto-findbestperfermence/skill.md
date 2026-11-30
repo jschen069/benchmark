@@ -1,6 +1,6 @@
 ---
 name: aisbench-pd-performance
-description: 使用 benchmark 仓库原生 AIS-bench 执行纯 Prefill 与纯 Decode 性能测试和自动寻优。用户要求纯P、纯D、max_out_len=1、prefix cache 100%、TTFT或TPOT目标测试时使用；不用于精度评测或PD混合负载。
+description: 使用 benchmark 仓库原生 AIS-bench 执行纯 Prefill 与纯 Decode 性能测试和自动寻优。用户要求纯P、纯D、稳态、max_out_len=1、prefix cache 100%、TTFT或TPOT目标测试时使用；不用于精度评测或PD混合负载。
 ---
 
 # AIS-bench 纯 P / 纯 D 性能寻优
@@ -11,7 +11,7 @@ description: 使用 benchmark 仓库原生 AIS-bench 执行纯 Prefill 与纯 De
 - 使用仓库原生 `ais_bench` CLI、模型配置和数据集配置。纯 P 和纯 D 均优先使用仓库内 `plugins/prefix_cache` 插件：纯 P 用唯一全长 seed + cold 模式生成精确 token 数据集，纯 D 用 warmup 模式和缓存验证。
 - AIS-bench 是压测客户端，不代替用户启动模型服务。先检查服务、模型名、tokenizer、API 路径和测试授权。
 - 接口与本文不一致时，以当前仓库源码、`ais_bench --help` 和 `ais-bench-prefix-cache --help` 为准，不混用其他版本参数。
-- 每个试验使用独立输出目录并串行执行；上一试验完全结束后再启动下一试验。
+- 每个试验使用独立目录并串行执行；最终按 8 的固定目录覆盖旧结果，不散落时间戳目录。
 - 先做小规模连通性测试，再开始寻优。服务配置、模型、输入长度、输出长度、请求数和统计口径在同一 CASE 内保持不变。
 
 ### 依赖安装
@@ -36,24 +36,27 @@ ais-bench-prefix-cache --help
 
 插件依赖包括 `ais-bench-benchmark`、`aiohttp`、`datasets>=2.12.0,<=3.6.0`、`Pillow`、`pyarrow<26.0.0`、`transformers`；如果 `run` 提示缺少服务化依赖，回到第 1 步补装 `requirements/api.txt` 和 `requirements/extra.txt`。
 
+内置截图 renderer 需要 matplotlib；镜像未带时执行 `pip3 install matplotlib`。
+
 缺少 `ais_bench` 或 `ais-bench-prefix-cache` 命令时先安装并验证，不要跳过，也不要用 `synthetic_gen_tokenid` 作为正式回退。
 
 ## 2. 补齐 CASE 输入
 
 至少确认以下字段；缺少目标值、请求数或搜索边界时先询问，不做无上限扫描。
 
-首轮交互应一次性问齐必填项：`mode`（纯 P 或纯 D）、服务端点与模型名、tokenizer 路径、输入/输出长度、`N`、目标值及单位。其余字段有默认值（统计口径 P99、默认按硬上界验收、重复次数 1、纯 D 缓存目标 100%），未提供时按默认执行并在报告中声明，避免多轮往返询问。
+首轮交互应一次性问齐必填项：`mode`（纯 P 或纯 D）、服务端点与模型名、tokenizer 路径、输入/输出长度、`N`、目标值及单位。其余字段有默认值（统计口径 Average、默认按硬上界验收、重复次数 1、纯 D 缓存目标 100%、`steady_state=false`），未提供时按默认执行并在报告中声明，避免多轮往返询问。
 
 | 字段 | 要求 |
 |---|---|
 | `case_id`、`mode` | `mode` 为 `pure_p` 或 `pure_d` |
 | 服务配置 | 地址、端口或完整 URL、模型名、tokenizer 路径、API 类型、DP rank 数、Prefix Cache block_size |
 | 输入/输出长度 | 纯 P 输出固定为 1；纯 D 输出必须大于 1 |
-| `N` | 每次试验的正式请求总数，必须大于 0 |
+| `N` | 每次试验正式请求总数；未指定时普通 case = 4×K，稳态 case = 10×K；显式 N 优先 |
 | 并发搜索 | 初始并发、候选序列或步长、最大并发、最大试验轮数 |
-| 速率搜索 | 纯 P 的最小速率步长、最大试验轮数；允许超过最大 QPS 时还需明确速率上限 |
+| `steady_state` | 仅 CASE 明确标注“稳态/steady state”时为 true；true 选 `stable_stage`、按 `stable` 阶段统计；默认 false。本 skill 不支持 RPS 型 CASE，纯 P 只调并发 K |
+| 报告元信息 | `model_key`、`hw_combo`、`npu_num`、`context_len`（可选，用于固定目录和 20 列结果） |
 | 目标 | 纯 P 的 TTFT 目标或纯 D 的 TPOT 目标，以及单位 |
-| 统计口径 | 明确使用 P50、P90、P99 或 Average；未指定时使用 P99 并声明 |
+| 统计口径 | 明确使用 Average、P50、P90 或 P99；未指定时使用 Average。目标验收固定用 Average，P99/P90 仅辅助 |
 | 容差 | 默认按硬上界验收（TTFT/TPOT ≤ 目标）；只有 CASE 明确要求“目标中心带”时才使用 ±10%，不得用容差把超过目标的点判为通过 |
 | 重复次数 | 未指定时单次测量；波动明显时重测并报告中位数及离散情况 |
 | 纯 D 缓存 | 目标命中率、Prefix Group、各 DP rank 覆盖要求；严格 CASE 默认 100%。按 5.1 的整 prompt 模式验收：块级 100%（4k 输入实测 token 级约 99.98%，仅剩 1 个不可缓存尾 token） |
@@ -80,8 +83,11 @@ ais-bench-prefix-cache --help
 | `aisbench.model.batch_size` | 当前并发 `K` |
 | `aisbench.model.max_out_len` | `1` |
 | `aisbench.model.stream` | `true` |
+| `aisbench.steady_state` | 普通 case `false`；CASE 标注稳态时 `true`（生成 `stable_stage`，CSV Stage=`stable`） |
 | `aisbench.extra_args` | `--num-warmups 0` |
 
+- 稳态 CASE 的 `N` 默认 `10×K`，普通 `4×K`；显式 N 优先。
+- 稳态不要通过 `extra_args` 传 `--summarizer`；插件按 `aisbench.steady_state` 生成 `StablePerfMetricCalculator`，普通 case 生成 `DefaultPerfMetricCalculator`。
 - `seed_blocks` 覆盖整个输入，`shared_prefix_tokens=0`，每条请求都是唯一的全长 seed；不能沿用默认 `seed_blocks=1`，否则 3968 token 的共享前缀会在 cold 模式下命中缓存，TTFT/QPS 不再是纯 P。
 - cold 模式会 reset 缓存；`shared_prefix_tokens=0` 时 inferencer 跳过逐 lane 串行，`batch_size` 才能真正形成并发（修复前平均并发会被压到 1）。
 - 检查 `full.jsonl` 的 `actual_input_tokens` 和性能 CSV 的 `InputTokens` 都等于配置的 `input_length`；实测命中率必须为 0.00%。
@@ -103,6 +109,7 @@ ais-bench-prefix-cache --help
 },
 "aisbench": {
   "model": {"batch_size": 13, "max_out_len": 1, "stream": true},
+  "steady_state": false,
   "extra_args": {"--num-warmups": 0}
 }
 ```
@@ -140,16 +147,17 @@ ais-bench-prefix-cache run --scenario "$SCENARIO"
 
 - 从 JSON 的公共指标读取 `Total Requests`、`Successful Requests`、`Failed Requests` 和 `Request Throughput`。
 - 实测 QPS 只取 `Request Throughput`，不得把配置的 `request_rate` 当作实测 QPS。
-- 从 CSV 读取 TTFT、TPOT 和并发。筛选 `Benchmark Stage=benchmark` 及当前并发对应的行；Percentile 使用 `Performance Stage=average` 行。
+- 从 CSV 读取 TTFT、TPOT、InputTokens、OutputTokens。CSV 第二列是 Stage：普通 case 为 `total`，稳态 case 为 `stable`；按 CASE 选择 stage，不能混用。指标列为 Average/Min/Max/Median/P75/P90/P99，本 skill 用 Average 验收，P99/P90 仅辅助。
+- 稳态 stage 的 N 是稳定区间请求数，可能小于配置 N；若 CSV 没有 `stable` 行，说明稳定区间未找到，该试验无效。
 - TTFT 和 TPOT 在性能 CSV 中以 ms 表示。比较前统一转换为目标单位，原始文件保留原单位。
 - `_details.jsonl` 用于逐请求审计；汇总指标以 JSON/CSV 为准，不用手工均值替代选定统计口径。
 - 同时保存命令、配置快照、日志、结果路径和缓存证据。缺失字段保持 `UNVERIFIED`，不填 0。
 
 ## 4. 纯 P：满足 TTFT 上界的最大并发寻优
 
-### 阶段一：R=0 扫描并发，找 TTFT 边界
+### 扫描并发，找 TTFT 边界
 
-1. 每个 K 使用 3.1 的插件 Scenario；固定 `N`、输入长度和 `max_out_len=1`，设置 `aisbench.model.batch_size=K`，不启用请求速率限制（等价 `R=0`）。
+1. 每个 K 使用 3.1 的插件 Scenario；固定 `N`、输入长度和 `max_out_len=1`，设置 `aisbench.model.batch_size=K`，不启用请求速率限制（等价 `R=0`）。稳态 CASE `N=10×K`，普通 `N=4×K`（显式 N 优先）。
 2. 按 CASE 候选序列增加整数并发；未给序列时从 1 开始按 2 倍增长，但不得超过最大并发。
 3. 每个有效结果记录 `K`、实测 QPS、TTFT、TPOT、E2E Latency、总请求数、失败数和结果路径。
 4. 同时跟踪两件事：QPS 是否平台化（相邻 K 的 QPS 增幅 <2%），以及 TTFT 是否越过目标上界。QPS 平台化**不是**停止条件：若 TTFT 仍低于目标上界，继续增加 K，直到 TTFT 首次超过上界或达到最大并发/轮次上限。
@@ -157,23 +165,14 @@ ais-bench-prefix-cache run --scenario "$SCENARIO"
    - TTFT > 上界：更新高并发边界；
    - TTFT ≤ 上界：更新低并发边界并记录候选。
    默认选择“TTFT ≤ 上界中最大的 K”；只有 CASE 明确要求目标中心带时，才改选 TTFT 最接近目标的 K。
-6. 若 K=1 时 TTFT 已超过上界，进入阶段二降速率；若达到最大并发时 TTFT 仍低于上界，报告“边界内最大 K”，不得外推。
+6. 若 K=1 时 TTFT 已超过上界，报告“边界外/硬件到顶”（本 skill 不降低 request_rate，也不支持 RPS 型 CASE）；若达到最大并发时 TTFT 仍低于上界，报告“边界内最大 K”，不得外推。
 7. 记录最终点定义：
    - `A`：最终 K 的实测 QPS（`Request Throughput`）。
    - `B`：最终并发 K。
    - `C`：该点实际完成的请求总数，本流程应等于 `N`。
 8. 对最终候选至少复核一次；记录复核值及波动。
 
-### 阶段二：只在需要时搜索请求速率
-
-1. 仅在以下情况使用：K=1、R=0 时 TTFT 已超过上界；或 CASE 明确要求固定请求速率 R / 允许 R>A 并给出速率上限。
-2. 固定阶段一选出的 K、请求数、输入长度和输出长度，只改变 R；在 `aisbench.extra_args` 中增加 `--request-rate R`，并发仍由 `aisbench.model.batch_size` 控制。
-3. 首次设置 R=A（阶段一的实测 QPS），读取选定统计口径的 TTFT。
-4. TTFT 高于目标上界时，将该速率记为高速率上界，下一次将速率减半，直到出现首个不超过目标上界的点。
-5. 形成“低速率点不超过上界、高速率点超过上界”的区间后，对速率做二分微调；最终选择不超过上界且相对目标误差最小的点。
-6. 速率变化小于最小步长、区间无可测试点或达到轮次上限时停止。
-7. 若 R=0 时 TTFT 已在目标上界内，R=0 就是该 K 下的最大吞吐点，不需要阶段二；不得为了“凑目标中心”而降低速率。
-8. 对最终候选至少复核一次；若波动导致结果跨出上界，报告波动，不挑选单次最好值冒充稳定结果。
+> 纯 P 只用并发 K 作为旋钮；验收用 Average。不要引入 request_rate 型 CASE。
 
 ## 5. 纯 D：100% 缓存条件下的 TPOT 并发寻优
 
@@ -197,8 +196,12 @@ ais-bench-prefix-cache run --scenario "$SCENARIO"
 | `requests.input_length`、`output_length` | 固定；输出长度必须大于 1；100% 整 prompt 模式用 `L = k × block_size + 1` |
 | `aisbench.model.stream` | `true` |
 | `aisbench.model.batch_size` | 当前整数并发 `K` |
+| `aisbench.steady_state` | 稳态 CASE 为 `true`（`stable_stage`，CSV Stage=`stable`）；普通 `false`（Stage=`total`） |
 | `aisbench.model.generation_kwargs.ignore_eos` | `true` |
 | `aisbench.extra_args` | 至少设置 `--num-warmups 0`，由插件负责缓存预热 |
+
+- 稳态 CASE `N` 默认 `10×K`，普通 `4×K`；插件按 `aisbench.steady_state` 选择 `StablePerfMetricCalculator` 或 `DefaultPerfMetricCalculator`。
+- 稳态与普通结果不能混用：稳态从 CSV 的 `stable` 阶段取 Average，普通从 `total` 阶段取。
 
 - 当前任务对缺省 `request_rate` 使用 0。检查生成配置及任务配置，确认没有非零值或时间戳回放；不要向 Scenario 添加未定义字段。
 - 插件预热和原生 `--num-warmups` 是两套机制。正式结果使用插件预热后的测量，原生额外预热保持为 0。
@@ -236,7 +239,7 @@ ais-bench-prefix-cache run --scenario "$SCENARIO"
 
 ### 5.2 原生 tokenid 数据的作用与限制
 
-原生 tokenid 路径不再是纯 P/纯 D 的主路径（纯 P 用 3.1 的插件路径，纯 D 用 5.1）；仅在兼容旧数据或诊断时使用，且仍受 vLLM 最后一块规则和实际长度漂移限制：
+原生合成数据可使用 `PrefixLen=RequestSize` 构造完全相同的 prompt，但仍受 vLLM 最后一块规则和实际长度漂移限制：
 
 - vLLM 前缀哈希覆盖 `floor((L-1)/B)` 个完整块。`PrefixLen=RequestSize` 且 L 恰好整块结束时，最后一个完整块不会命中（4k 实测 31/32=96.88%）；把输入改为 `k×B+1`（保留 1 个尾 token）后，所有完整块可命中，token 级约 99.98%。
 - 之前观测到的“96%~97%”是累计 counter 口径：包含 1 个冷 warmup 请求和尾部非整块。按 warmup 后 baseline 差值统计，且 warmup 使用与正式请求相同的总长度（含尾 token）时，正式实测可等于理论值。
@@ -247,14 +250,14 @@ ais-bench-prefix-cache run --scenario "$SCENARIO"
 
 ### 5.3 并发搜索算法
 
-1. 固定 `request_rate=0`、请求数、输入/输出长度、Prefix Group、缓存目标和统计口径，只改变整数并发 `K`。
+1. 固定 `request_rate=0`、请求数、输入/输出长度、Prefix Group、缓存目标和统计口径，只改变整数并发 `K`；稳态 `N=10×K`，普通 `N=4×K`。
 2. 从初始并发开始；未给候选序列时按 2 倍增长。每轮必须先通过缓存有效性检查，再读取 TPOT。
-3. 默认按硬上界：`TPOT ≤ 目标` 即通过，`TPOT > 目标` 即失败；只有 CASE 明确要求目标中心带时才使用 ±10% 带。
-4. `TPOT > 上界` 时减小 K；`TPOT ≤ 上界` 时增大 K，直到形成“低并发点 ≤ 上界、高并发点 > 上界”的包围区间。
-5. 对区间内未测试整数并发取中点二分：`TPOT ≤ 上界` 则更新低并发边界并记录候选，`TPOT > 上界` 则更新高并发边界。
+3. 默认按硬上界：`TPOT Average ≤ 目标` 即通过，`TPOT Average > 目标` 即失败；只有 CASE 明确要求目标中心带时才使用 ±10% 带。
+4. `TPOT Average > 上界` 时减小 K；`TPOT Average ≤ 上界` 时增大 K，直到形成“低并发点 ≤ 上界、高并发点 > 上界”的包围区间。
+5. 对区间内未测试整数并发取中点二分：`TPOT Average ≤ 上界` 则更新低并发边界并记录候选，`TPOT Average > 上界` 则更新高并发边界。
 6. 没有剩余整数点、达到最大并发或达到最大轮次时停止。若边界在初始并发或最大并发之外，报告边界结果，不外推。
-7. 在所有执行成功且缓存证据完整的点中，选择满足 `TPOT ≤ 上界` 的最大 K；若 CASE 要求中心带，再在候选中选 TPOT 最接近目标者；若仍相同，选择实测 QPS 更高者。
-8. 对最终并发复核 TPOT 和实际缓存命中率，两者均通过才记录为最终有效结果。
+7. 在所有执行成功且缓存证据完整的点中，选择满足 `TPOT Average ≤ 上界` 的最大 K；若 CASE 要求中心带，再在候选中选 TPOT 最接近目标者；若仍相同，选择实测 QPS 更高者。
+8. 对最终并发复核 TPOT Average 和实际缓存命中率，两者均通过才记录为最终有效结果；稳态必须从 `stable` 阶段读取，没有 `stable` 行则无效。
 
 ## 6. 无效结果与停止条件
 
@@ -263,10 +266,13 @@ ais-bench-prefix-cache run --scenario "$SCENARIO"
 - 命令失败、进程异常中断、结果文件不完整或配置快照与试验变量不符。
 - 正式请求总数与 `N` 不符，或存在未解释的失败请求。
 - 选定 TTFT/TPOT 统计值缺失，或单位无法确认。
+- 稳态 CASE 的 CSV 没有 `stable` 阶段，或稳定区间请求数不足/区间不存在。
+- 纯 D 的实测命中率比理论值低超过 0.1pp（或 <0.9）；纯 P 的实测命中率 >0。
+- 服务在试验中崩溃/重启，或稳定阶段 `E2EL_max ≥ stable Duration / 3`（吞吐置信度不足）。
 - 纯 D 的理论命中率、实测命中率、Prefix Group 或 DP rank 覆盖不满足 CASE。
 - 结果混入其他并发、其他试验或无法区分的预热数据。
 
-每轮记录：`trial_id`、模式、完整命令、并发、请求速率、请求数、输入/输出长度、目标值及单位、统计口径、实测 TTFT/TPOT/QPS、执行状态、证据状态、性能有效性、缓存理论值/实测值、结果路径和无效原因。
+每轮记录：`trial_id`、模式、完整命令、并发、请求数、输入/输出长度、目标值及单位、统计口径、实测 TTFT/TPOT/QPS、执行状态、证据状态、性能有效性、缓存理论值/实测值、结果路径和无效原因。
 
 ## 7. 最终报告
 
@@ -281,7 +287,86 @@ ais-bench-prefix-cache run --scenario "$SCENARIO"
 
 1. CASE 配置、模型服务、数据集、统计口径、单位和容差。
 2. 全部试验记录及被剔除结果的原因。
-3. 纯 P 的 `A/B/C`（最终 K 的实测 QPS、最终并发 K、完成请求数）、TTFT、总请求数及与目标上界的对比；如使用速率搜索，另报最终 R。同时报告 `InputTokens` 是否等于配置输入长度（无 decode 漂移）以及实际缓存命中率是否为 0.00%。
-4. 纯 D 的最终并发、TPOT、QPS、总请求数、理论/实测缓存命中率、实际输入 token 数、完整块数与尾 token 数、各 DP rank 证据及目标对比；注明实测命中率是否已扣除 warmup。
+3. 纯 P 的 `A/B/C`（最终 K 的实测 QPS、最终并发 K、完成请求数）、TTFT Average、总请求数、stage（`total`/`stable`）及与目标上界的对比；同时报告 `InputTokens` 是否等于配置输入长度（无 decode 漂移）和实际缓存命中率是否为 0.00%。
+4. 纯 D 的最终并发、TPOT Average、QPS、总请求数、stage、理论/实测缓存命中率、实际输入 token 数、完整块数与尾 token 数、各 DP rank 证据及目标对比；注明实测命中率是否已扣除 warmup。
 5. 最终结果对应的 AIS-bench JSON、CSV、配置快照、日志和插件结果路径。
 6. 搜索是否触及边界、测量波动、未验证项和限制。不得将边界内最优表述为全局最优；不得将共享前缀配置表述为实测缓存命中率；不得把 token 级 99.98% 表述为 token 级 100%，也不得把块级 100% 表述为 token 级 100%。
+
+## 8. 结果展示与落盘
+
+### 8.1 固定目录
+
+最终产物不按时间戳散落，统一覆盖到：
+
+```text
+{out_root}/{date}/{model_key}/{hw_combo}/{kind}_{in_len}k[_out_len]k/
+├── cc{K}_reqs{N}/                 # 每档
+│   ├── result.json                # 归一化 20 列
+│   ├── raw_common_metric.json
+│   ├── raw_performance_parameters.csv
+│   ├── raw_analysis.json
+│   ├── aisbench_stdout.txt        # 含实际执行的 aisbench 命令
+│   ├── aisbench_result.png
+│   ├── aisbench_metrics.png
+│   └── report.md
+└── rows.json                      # 可选：所有档 result.json 的数组
+```
+
+- `kind` 为 `pure_prefill` / `pure_decode`；稳态纯 P 在 `pure_prefill_{in}k/{ttft}ms_stable/` 下、稳态纯 D 在 `pure_decode_{in}k_{out}k/{tpot}ms_stable/` 下再放 `cc{K}_reqs{N}/`。
+- 重跑同一 case **覆盖**旧目录；原始插件时间戳 work dir 只作为 source，`result.json.source_*` 记录其路径。
+
+### 8.2 result.json（精简 20 列）
+
+| # | 字段 | 来源 |
+|---|---|---|
+| 1 | `context_len` | 服务 `max_model_len` |
+| 2 | `in_len` | CSV `InputTokens` Average |
+| 3 | `out_len` | CSV `OutputTokens` Average |
+| 4 | `hbm_hit_rate` | `analysis.json` 的 `actual.global_hit_rate` |
+| 5 | `external_hit_rate` | 池化场景的 external 命中率（无则为 null） |
+| 6 | `total_requests` | 性能 JSON `Total Requests` |
+| 7 | `max_cc` | `Max Concurrency` |
+| 8 | `actual_cc` | `Concurrency` |
+| 9 | `qps` | `Request Throughput` |
+| 10 | `TTFT_avg_ms` | CSV `TTFT` Average（验收指标） |
+| 11 | `TTFT_p99_ms` | CSV `TTFT` P99（辅助） |
+| 12 | `TPOT_avg_ms` | CSV `TPOT` Average（验收指标） |
+| 13 | `TPOT_p99_ms` | CSV `TPOT` P99（辅助） |
+| 14 | `E2EL_avg_ms` | CSV `E2EL` Average |
+| 15 | `input_token_throughput` | `Input Token Throughput` |
+| 16 | `single_input_throughput` | 15 ÷ `npu_num` |
+| 17 | `out_throughput` | `Output Token Throughput` |
+| 18 | `single_out_throughput` | 17 ÷ `npu_num` |
+| 19 | `total_throughput` | `Total Token Throughput` |
+| 20 | `single_E2E_throughput` | 19 ÷ `npu_num` |
+
+另附元数据：`mode`、`stage`（`total`/`stable`）、`K`、`N`、`npu_num`、`model_key`、`hw_combo`、`target_metric`、`target_ms`、`target_status`、`expected_input_len`、`input_len_status`、`theoretical_hit_rate`、`source_*`。
+
+### 8.3 内置 renderer
+
+```bash
+python3 .agents/skills/aisbench-auto-findbestperfermence/scripts/render_result.py \
+  --perf-csv  <run>/aisbench/<ts>/performances/<abbr>/<abbr>.csv \
+  --perf-json <run>/aisbench/<ts>/performances/<abbr>/<abbr>.json \
+  --analysis-json <run>/result/<run_id>.analysis.json \
+  --out-dir <固定档目录> \
+  --mode pure_p|pure_d \
+  --stage auto \
+  --k <K> --n <N> --npu-num <卡数> \
+  --context-len <max_model_len> \
+  --expected-input-len <输入长度> \
+  --target-ms <目标> \
+  --title "<标题>"
+```
+
+- `--stage auto` 优先 `stable`，否则 `total`；稳态 CASE 必须能选到 `stable`。
+- renderer 生成 `result.json`、`aisbench_result.png`、`aisbench_metrics.png`、`report.md`，并复制 raw JSON/CSV/analysis；`--stdout` 可再复制 `aisbench_stdout.txt`。
+- 搜索结束后把各档 `result.json` 合并为 `rows.json`，按 5 节格式写序列级 `report.md`：元信息 → 全表带★最佳 → 结论 → 数据分析 → 产物清单。
+
+### 8.4 截图检查（必做）
+
+- [ ] `aisbench_result.png` 可读；`stage`、`K/N`、`InputTokens`、`TTFT/TPOT` 的 Average 正确，P99 辅助。
+- [ ] 纯 D 的 `hbm_hit_rate` 出现在截图中，且 ≈理论值（4k 全 prompt 模式约 99.98%）。
+- [ ] 纯 P 的 `InputTokens` 等于配置输入长度，`input_len_status=PASS`。
+- [ ] `target_status` 与 Average 目标判断一致；稳态 CASE 的 `stage=stable`。
+- [ ] 中文标签乱码时指定中文字体或改用英文标签。

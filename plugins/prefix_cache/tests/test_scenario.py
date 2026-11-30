@@ -298,6 +298,16 @@ class LoadScenarioErrorTest(unittest.TestCase):
         self._expect({"prefix_cache": {"target_hit_rate": 1.5}}, "target_hit_rate")
         self._expect({"prefix_cache": {"target_hit_rate": True}}, "target_hit_rate")
 
+    def test_steady_state_must_be_boolean(self):
+        self._expect({"aisbench": {"steady_state": "yes"}}, "steady_state")
+
+    def test_steady_state_true_allowed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            scenario = load_scenario(
+                self._write(folder, {"aisbench": {"steady_state": True}})
+            )
+            self.assertTrue(scenario.section("aisbench")["steady_state"])
+
     def test_seed_blocks_zero_allowed(self):
         with tempfile.TemporaryDirectory() as folder:
             scenario = load_scenario(self._write(folder, {"prefix_cache": {"seed_blocks": 0}}))
