@@ -19,7 +19,13 @@ logger = AISLogger()
 @LOAD_DATASET.register_module()
 class PrefixCacheDataset(BaseDataset):
     @staticmethod
-    def load(requests_path: str, full_path: str, manifest_path: str, **kwargs) -> Dataset:
+    def load(
+        requests_path: str,
+        full_path: str,
+        manifest_path: str,
+        runtime_requests_path: str | None = None,
+        **kwargs,
+    ) -> Dataset:
         """把 prepare 阶段生成的 requests/full 工件加载为 HuggingFace Dataset。
 
         校验 manifest 与两份工件的一致性，再把请求的 question/answer、full 中的
@@ -28,10 +34,11 @@ class PrefixCacheDataset(BaseDataset):
         """
         manifest_file = Path(manifest_path).resolve()
         logger.debug(
-            "[aisbench-dataset] load start requests_path=%s full_path=%s manifest_path=%s extra_kwargs=%s",
+            "[aisbench-dataset] load start requests_path=%s full_path=%s manifest_path=%s runtime_requests_path=%s extra_kwargs=%s",
             requests_path,
             full_path,
             manifest_file,
+            runtime_requests_path,
             sorted(kwargs),
         )
         validation = validate_artifacts(manifest_file)
@@ -41,6 +48,12 @@ class PrefixCacheDataset(BaseDataset):
         full = read_jsonl(Path(full_path).resolve())
         if len(requests) != len(full):
             raise ArtifactValidationError("requests/full row count mismatch")
+        if runtime_requests_path:
+            active_requests = read_jsonl(Path(runtime_requests_path).resolve())
+            if len(active_requests) != len(full):
+                raise ArtifactValidationError("runtime_requests/full row count mismatch")
+        else:
+            active_requests = requests
         mode = manifest["prefix_cache"]["mode"]
         logger.debug(
             "[aisbench-dataset] artifacts loaded run_id=%s cache_mode=%s request_rows=%d full_rows=%d",
@@ -50,7 +63,7 @@ class PrefixCacheDataset(BaseDataset):
             len(full),
         )
         rows = []
-        for index, (request, audit) in enumerate(zip(requests, full)):
+        for index, (request, audit) in enumerate(zip(active_requests, full)):
             # 审计行的 sequence_index 必须与行号一致，保证路由元数据对齐。
             if audit["sequence_index"] != index:
                 raise ArtifactValidationError(f"route metadata order mismatch at row {index}")
