@@ -93,6 +93,7 @@ class RequestPlan:
     watermark_after: int = 0       # 模拟：请求后缓存水位
     suffix_padding_tokens: int = 0
     boundary_repairs: tuple[dict[str, Any], ...] = ()
+    block0_char_len: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         row = asdict(self)
@@ -100,6 +101,8 @@ class RequestPlan:
             row.pop("boundary_repairs")
         if not self.suffix_padding_tokens:
             row.pop("suffix_padding_tokens")
+        if self.block0_char_len is None:
+            row.pop("block0_char_len")
         return row
 
 
@@ -1488,6 +1491,38 @@ def find_boundary_safe_token_ids(tokenizer: TokenizerLike, minimum: int) -> list
     return result
 
 
+def find_pairwise_safe_token_ids(
+    tokenizer: TokenizerLike,
+    safe_ids: Sequence[int],
+    limit: int = 32,
+) -> list[int]:
+    """Select boundary-safe tokens whose decoded texts never merge in any pairwise order."""
+    selected: list[int] = []
+    texts: dict[int, str] = {}
+    for token_id in dict.fromkeys(safe_ids):
+        text = tokenizer.decode([token_id], skip_special_tokens=False)
+        if not text or tokenizer.encode(text, add_special_tokens=False) != [token_id]:
+            continue
+        if tokenizer.encode(text + text, add_special_tokens=False) != [token_id, token_id]:
+            continue
+        if any(
+            tokenizer.encode(texts[existing] + text, add_special_tokens=False) != [existing, token_id]
+            or tokenizer.encode(text + texts[existing], add_special_tokens=False) != [token_id, existing]
+            for existing in selected
+        ):
+            continue
+        selected.append(token_id)
+        texts[token_id] = text
+        if len(selected) >= limit:
+            break
+    if len(selected) < 2:
+        raise ArtifactValidationError(
+            "tokenizer does not have at least two pairwise boundary-safe tokens for block0_reroll slots"
+        )
+    logger.info("[gen] find_pairwise_safe_token_ids candidates=%d selected=%d", len(safe_ids), len(selected))
+    return selected
+
+
 def _seed_round_trips(tokenizer: TokenizerLike, seed: Sequence[int]) -> bool:
     """校验 seed token 序列 decode 后再 encode 能原样恢复（round-trip 安全）。"""
     text = tokenizer.decode(seed, skip_special_tokens=False)
@@ -1691,14 +1726,20 @@ def build_canonical_prefixes(
     *,
     prefix_lengths: dict[str, Sequence[int]] | None = None,
     safe_ids: Sequence[int] | None = None,
+    reserve_block0_slot: bool = False,
+    random_seed: int = 0,
 ) -> dict[str, CanonicalPrefix]:
     """为每个 Prefix Group 构造 canonical 前缀（语料重复拼接至组内最大共享长度）。
 
     各组的首个 block 必须互不相同，否则无法区分组；冲突时用确定性组标记兜底。
     """
-    logger.info("[gen] build_canonical_prefixes groups=%s max_lengths=%s block_size=%d", sorted(group_sources), max_lengths, block_size)
+    logger.info("[gen] build_canonical_prefixes groups=%s max_lengths=%s block_size=%d reserve_block0_slot=%s", sorted(group_sources), max_lengths, block_size, reserve_block0_slot)
     result: dict[str, CanonicalPrefix] = {}
     first_blocks: set[tuple[int, ...]] = set()
+    slot_safe_ids: list[int] | None = None
+    if reserve_block0_slot:
+        base_safe_ids = list(safe_ids) if safe_ids is not None else find_boundary_safe_token_ids(tokenizer, max(2, min(64, len(tokenizer))))  # type: ignore[arg-type]
+        slot_safe_ids = find_pairwise_safe_token_ids(tokenizer, base_safe_ids)
     for group_position, group in enumerate(sorted(group_sources)):
         source_records = list(group_sources[group])
         if not source_records:
@@ -1708,20 +1749,40 @@ def build_canonical_prefixes(
         boundaries = list(prefix_lengths[group]) if prefix_lengths is not None else [max_lengths[group]]
         boundaries.append(block_size)
         repairs: tuple[dict[str, Any], ...] = ()
-        # 尝试不同旋转起点，找到首个 block 不与其他组冲突的版本。
-        for offset in range(len(source_records)):
-            rotated = source_records[offset:] + source_records[:offset]
-            candidate_tokens, candidate_indices, candidate_hashes = _repeat_tokens(
-                rotated, tokenizer, max(max_lengths[group], block_size)
+        if reserve_block0_slot:
+            assert slot_safe_ids is not None
+            block0 = build_unique_seed(
+                tokenizer, slot_safe_ids, f"block0:{group}", block_size,
+                random_seed + group_position * 10007, first_blocks,
             )
-            candidate_tokens, candidate_text, candidate_repairs = _repair_canonical_boundaries(
+            source_tokens, indices, hashes = _repeat_tokens(
+                source_records, tokenizer, max(max_lengths[group], block_size)
+            )
+            candidate_tokens = list(block0) + source_tokens[block_size:]
+            candidate_tokens, candidate_text, repairs = _repair_canonical_boundaries(
                 tokenizer, candidate_tokens, boundaries, safe_ids, group,
             )
-            if tuple(candidate_tokens[:block_size]) not in first_blocks:
-                selected = candidate_tokens, candidate_indices, candidate_hashes, candidate_text
-                repairs = candidate_repairs
-                logger.info("[gen] build_canonical_prefixes group=%s accepted rotation offset=%d", group, offset)
-                break
+            if tuple(candidate_tokens[:block_size]) != block0:
+                raise ArtifactValidationError(f"canonical prefix block0 changed during boundary repair for {group}")
+            block0_text = tokenizer.decode(block0, skip_special_tokens=False)
+            if not candidate_text.startswith(block0_text):
+                raise ArtifactValidationError(f"canonical prefix text does not preserve block0 boundary for {group}")
+            selected = candidate_tokens, indices, hashes, candidate_text
+        else:
+            # 尝试不同旋转起点，找到首个 block 不与其他组冲突的版本。
+            for offset in range(len(source_records)):
+                rotated = source_records[offset:] + source_records[:offset]
+                candidate_tokens, candidate_indices, candidate_hashes = _repeat_tokens(
+                    rotated, tokenizer, max(max_lengths[group], block_size)
+                )
+                candidate_tokens, candidate_text, candidate_repairs = _repair_canonical_boundaries(
+                    tokenizer, candidate_tokens, boundaries, safe_ids, group,
+                )
+                if tuple(candidate_tokens[:block_size]) not in first_blocks:
+                    selected = candidate_tokens, candidate_indices, candidate_hashes, candidate_text
+                    repairs = candidate_repairs
+                    logger.info("[gen] build_canonical_prefixes group=%s accepted rotation offset=%d", group, offset)
+                    break
         if selected is None:
             # Explicitly duplicated corpus selections can make every source rotation
             # identical. Add a deterministic group marker only in that collision case

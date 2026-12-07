@@ -10,12 +10,13 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from .artifacts import artifact_paths, validate_artifacts, write_json
-from .errors import PrefixCacheError, RuntimeCapabilityError
+from .artifacts import artifact_paths, read_jsonl, validate_artifacts, write_json, write_jsonl
+from .errors import ArtifactValidationError, PrefixCacheError, RuntimeCapabilityError
 from .metrics import (
     MetricSnapshot,
     diff_metrics,
@@ -161,6 +162,19 @@ class VLLMClient:
                     time.perf_counter() - started,
                 )
                 return raw
+        except urllib.error.HTTPError as exc:
+            logger.error(
+                "[runtime] HTTP request failed method=%s url=%s dp_rank=%s elapsed_seconds=%.6f status_code=%s",
+                method,
+                _safe_url(url),
+                dp_rank,
+                time.perf_counter() - started,
+                exc.code,
+            )
+            raise RuntimeCapabilityError(
+                f"vLLM request failed: {method} {_safe_url(url)}: HTTP {exc.code}",
+                status_code=exc.code,
+            ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             logger.error(
                 "[runtime] HTTP request failed method=%s url=%s dp_rank=%s elapsed_seconds=%.6f error_type=%s",
@@ -174,17 +188,33 @@ class VLLMClient:
                 f"vLLM request failed: {method} {_safe_url(url)}: {type(exc).__name__}"
             ) from exc
 
-    def send_completion(self, prompt: str, max_tokens: int, dp_rank: int | None = None) -> dict[str, Any]:
+    def send_completion(
+        self,
+        prompt: str,
+        max_tokens: int,
+        dp_rank: int | None = None,
+        *,
+        cache_salt: str | None = None,
+    ) -> dict[str, Any]:
         """发送一条非流式 completion 请求并解析 JSON 响应。"""
         prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         logger.info(
-            "[runtime] completion start dp_rank=%s prompt_chars=%d prompt_sha256=%s max_tokens=%d",
+            "[runtime] completion start dp_rank=%s prompt_chars=%d prompt_sha256=%s max_tokens=%d cache_salt=%s",
             dp_rank,
             len(prompt),
             prompt_sha256,
             max_tokens,
+            bool(cache_salt),
         )
-        body = {"model": self.config["model"], "prompt": prompt, "max_tokens": max_tokens, "temperature": 0, "stream": False}
+        body: dict[str, Any] = {
+            "model": self.config["model"],
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": False,
+        }
+        if cache_salt is not None:
+            body["cache_salt"] = cache_salt
         raw = self._request(self.config["inference_url"], "POST", body, dp_rank)
         try:
             result = json.loads(raw)
@@ -203,6 +233,142 @@ class VLLMClient:
                 len(raw),
             )
             raise RuntimeCapabilityError("vLLM completion returned invalid JSON") from exc
+
+    def send_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        dp_rank: int | None = None,
+        *,
+        cache_salt: str | None = None,
+    ) -> dict[str, Any]:
+        """发送一条非流式 chat completion 请求并解析 JSON 响应。"""
+        body: dict[str, Any] = {
+            "model": self.config["model"],
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": False,
+        }
+        if cache_salt is not None:
+            body["cache_salt"] = cache_salt
+        raw = self._request(self.config["inference_url"], "POST", body, dp_rank)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeCapabilityError("vLLM chat completion returned invalid JSON") from exc
+
+    @staticmethod
+    def _extract_cached_tokens(response: dict[str, Any]) -> int | None:
+        usage = response.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        details = usage.get("prompt_tokens_details")
+        if not isinstance(details, dict):
+            return None
+        cached = details.get("cached_tokens")
+        if isinstance(cached, bool) or not isinstance(cached, int):
+            return None
+        return cached
+
+    def probe_cache_salt(
+        self,
+        block_size: int,
+        round_id: str,
+        *,
+        chat: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a 3-step closed-loop probe to verify whether vLLM honors cache_salt."""
+        probe_tokens = max(block_size * 2, 64)
+        probe_prompt = f"pcprobe-{round_id} " + " ".join(f"w{idx % 17}" for idx in range(probe_tokens))
+        probe_rank = 0 if self.scenario.dp_size > 1 else None
+        salt_a = f"probe-a-{round_id}"
+        salt_b = f"probe-b-{round_id}"
+
+        def send_probe(salt: str) -> dict[str, Any]:
+            if chat:
+                return self.send_chat_completion(
+                    [{"role": "user", "content": probe_prompt}],
+                    1,
+                    probe_rank,
+                    cache_salt=salt,
+                )
+            return self.send_completion(probe_prompt, 1, probe_rank, cache_salt=salt)
+
+        logger.info(
+            "[runtime] phase=cache_salt_probe start round_id=%s chat=%s dp_rank=%s probe_words=%d",
+            round_id,
+            chat,
+            probe_rank,
+            probe_tokens,
+        )
+        try:
+            send_probe(salt_a)
+        except RuntimeCapabilityError as exc:
+            if exc.status_code in (400, 422):
+                verdict = {
+                    "supported": False,
+                    "reason": f"http_{exc.status_code}_rejected",
+                    "method": "http_status",
+                }
+                logger.warning("[runtime] phase=cache_salt_probe verdict=%s", verdict)
+                return verdict
+            raise
+
+        snap1 = self.snapshot()
+        resp2 = send_probe(salt_a)
+        snap2 = self.snapshot()
+        resp3 = send_probe(salt_b)
+        snap3 = self.snapshot()
+
+        cached_2 = self._extract_cached_tokens(resp2)
+        cached_3 = self._extract_cached_tokens(resp3)
+        if cached_2 is not None and cached_3 is not None:
+            method = "response_usage"
+            same_hits = cached_2
+            diff_hits = cached_3
+        else:
+            method = "metrics_delta"
+            delta_same = diff_metrics(snap1, snap2)
+            delta_diff = diff_metrics(snap2, snap3)
+            rank_key = probe_rank if probe_rank is not None else 0
+            same_hits = (
+                delta_same.by_rank[rank_key].hits
+                if rank_key in delta_same.by_rank
+                else delta_same.global_hits
+            )
+            diff_hits = (
+                delta_diff.by_rank[rank_key].hits
+                if rank_key in delta_diff.by_rank
+                else delta_diff.global_hits
+            )
+
+        if same_hits <= 0:
+            verdict = {
+                "supported": False,
+                "reason": "same_salt_no_hit",
+                "method": method,
+                "same_salt_hits": same_hits,
+                "diff_salt_hits": diff_hits,
+            }
+        elif diff_hits > 0:
+            verdict = {
+                "supported": False,
+                "reason": "silently_ignored",
+                "method": method,
+                "same_salt_hits": same_hits,
+                "diff_salt_hits": diff_hits,
+            }
+        else:
+            verdict = {
+                "supported": True,
+                "reason": "verified",
+                "method": method,
+                "same_salt_hits": same_hits,
+                "diff_salt_hits": diff_hits,
+            }
+        logger.info("[runtime] phase=cache_salt_probe verdict=%s", verdict)
+        return verdict
 
     def snapshot(self) -> MetricSnapshot:
         """抓取当前 Prefix Cache 指标快照（用于基线/结束对比）。"""
@@ -262,7 +428,12 @@ class VLLMClient:
                 return result
             raise
 
-    def warm_every_group_rank(self, plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def warm_every_group_rank(
+        self,
+        plan: list[dict[str, Any]],
+        *,
+        cache_salt: str | None = None,
+    ) -> list[dict[str, Any]]:
         """按 warmup 计划预热：覆盖每个 Prefix Group × DP rank 组合，并记录耗时。
 
         校验计划是否完备（不重不漏），再依次发送预热请求把缓存前缀写满。
@@ -286,7 +457,15 @@ class VLLMClient:
                 item.get("shared_prefix_tokens"),
                 item.get("max_tokens", 1),
             )
-            self.send_completion(item["prompt"], int(item.get("max_tokens", 1)), rank)
+            if cache_salt is not None:
+                self.send_completion(
+                    item["prompt"],
+                    int(item.get("max_tokens", 1)),
+                    rank,
+                    cache_salt=cache_salt,
+                )
+            else:
+                self.send_completion(item["prompt"], int(item.get("max_tokens", 1)), rank)
             result = {"group_id": item["group_id"], "dp_rank": item["dp_rank"], "success": True, "elapsed_seconds": time.perf_counter() - started}
             results.append(result)
             logger.info("[runtime] phase=warmup request_complete result=%s", result)
@@ -328,7 +507,13 @@ def _render_config_value(value: Any, imports: list[str], refs: dict[tuple[str, s
     return value
 
 
-def render_aisbench_config(config_path: Path, scenario: Scenario) -> Path:
+def render_aisbench_config(
+    config_path: Path,
+    scenario: Scenario,
+    *,
+    cache_salt: str | None = None,
+    runtime_requests_path: Path | str | None = None,
+) -> Path:
     """Execute the user's AISBench config as plain Python and render a static config file.
 
     AISBench loads configs through mmengine with lazy imports, so config files
@@ -348,6 +533,10 @@ def render_aisbench_config(config_path: Path, scenario: Scenario) -> Path:
         "AISBENCH_PREFIX_CACHE_SCENARIO": str(scenario.source_path),
         "AISBENCH_PREFIX_CACHE_MANIFEST": str(manifest_path),
     }
+    if cache_salt is not None:
+        env_values["AISBENCH_PREFIX_CACHE_CACHE_SALT"] = cache_salt
+    if runtime_requests_path is not None:
+        env_values["AISBENCH_PREFIX_CACHE_RUNTIME_REQUESTS"] = str(runtime_requests_path)
     work_dir = scenario.section("aisbench").get("work_dir")
     if work_dir:
         work_dir_path = Path(work_dir)
@@ -453,12 +642,133 @@ def run_aisbench_with_polling(
     return returncode, samples
 
 
+_RUNTIME_WARNING_CODES = {
+    "ASSUME_EMPTY_CACHE",
+    "ACTUAL_DEVIATION",
+    "CACHE_ISOLATION_FALLBACK",
+    "CACHE_ISOLATION_NONE",
+}
+
+
+def _next_reroll_block0(
+    safe_token_ids: list[int],
+    id_to_text: dict[int, str],
+    block_size: int,
+    round_id: str,
+    key: str,
+    used_blocks: set[tuple[int, ...]],
+) -> tuple[tuple[int, ...], str]:
+    """Deterministically generate a fresh Block-0 token tuple and decoded text."""
+    for nonce in range(4096):
+        digest = hashlib.sha256(f"block0-reroll:{round_id}:{key}:{nonce}".encode("utf-8")).digest()
+        pos = 0
+        block_list: list[int] = []
+        for _ in range(block_size):
+            block_list.append(safe_token_ids[digest[pos] % len(safe_token_ids)])
+            pos = (pos + 1) % len(digest)
+        candidate = tuple(block_list)
+        if candidate not in used_blocks:
+            used_blocks.add(candidate)
+            return candidate, "".join(id_to_text[token_id] for token_id in candidate)
+    raise RuntimeCapabilityError(f"unable to generate unique block0 reroll slot for {key}")
+
+
+def _build_block0_reroll_round(
+    manifest: dict[str, Any],
+    manifest_path: Path,
+    round_id: str,
+    output_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build per-round requests and warmup plan by equal-length Block-0 slot replacement."""
+    slots = manifest.get("cache_isolation_slots")
+    if not isinstance(slots, dict) or not slots.get("supported"):
+        raise RuntimeCapabilityError(
+            "prepared artifacts do not contain block0_reroll slot metadata; "
+            "re-run prepare with service.cache_isolation='auto' or 'block0_reroll'"
+        )
+    block_size = int(slots["block_size"])
+    safe_token_ids = [int(value) for value in slots["safe_token_ids"]]
+    safe_token_texts = [str(value) for value in slots["safe_token_texts"]]
+    if len(safe_token_ids) < 2 or len(safe_token_ids) != len(safe_token_texts):
+        raise ArtifactValidationError("invalid cache_isolation_slots safe token mapping in manifest")
+    id_to_text = dict(zip(safe_token_ids, safe_token_texts))
+    group_block0: dict[str, dict[str, Any]] = slots["group_block0"]
+
+    used_blocks: set[tuple[int, ...]] = {
+        tuple(int(token_id) for token_id in spec["token_ids"])
+        for spec in group_block0.values()
+    }
+    group_new_text: dict[str, str] = {}
+    group_new_sha256: dict[str, str] = {}
+    for group in sorted(group_block0):
+        tokens, text = _next_reroll_block0(
+            safe_token_ids, id_to_text, block_size, round_id, f"group:{group}", used_blocks,
+        )
+        group_new_text[group] = text
+        group_new_sha256[group] = hashlib.sha256(bytes(str(list(tokens)), "utf-8")).hexdigest()
+
+    base = manifest_path.parent
+    full_rows = read_jsonl(base / manifest["artifacts"]["full"]["name"])
+    request_rows = read_jsonl(base / manifest["artifacts"]["requests"]["name"])
+    if len(full_rows) != len(request_rows):
+        raise ArtifactValidationError("requests/full row count mismatch")
+
+    rerolled_requests: list[dict[str, Any]] = []
+    for index, (req_row, full_row) in enumerate(zip(request_rows, full_rows)):
+        char_len = full_row.get("block0_char_len")
+        question = req_row["question"]
+        if isinstance(char_len, bool) or not isinstance(char_len, int) or char_len < 1 or char_len > len(question):
+            raise ArtifactValidationError(f"missing or invalid block0_char_len at full row {index}")
+        if int(full_row["shared_prefix_tokens"]) > 0:
+            group_id = full_row["group_id"]
+            orig_spec = group_block0[group_id]
+            if char_len != int(orig_spec["char_len"]) or not question.startswith(orig_spec["text"]):
+                raise ArtifactValidationError(f"request row {index} block0 prefix mismatch for {group_id}")
+            new_prefix = group_new_text[group_id]
+        else:
+            _, new_prefix = _next_reroll_block0(
+                safe_token_ids, id_to_text, block_size, round_id, f"req:{full_row['request_id']}", used_blocks,
+            )
+        updated = dict(req_row)
+        updated["question"] = new_prefix + question[char_len:]
+        rerolled_requests.append(updated)
+
+    rerolled_warmup: list[dict[str, Any]] = []
+    for item in manifest.get("warmup", {}).get("plan", []):
+        updated_item = dict(item)
+        prompt = item["prompt"]
+        if int(item.get("shared_prefix_tokens", 0)) > 0:
+            group_id = item["group_id"]
+            orig_spec = group_block0[group_id]
+            orig_char_len = int(orig_spec["char_len"])
+            if not prompt.startswith(orig_spec["text"]):
+                raise ArtifactValidationError(f"warmup item {item.get('request_id')} block0 mismatch for {group_id}")
+            new_prefix = group_new_text[group_id]
+            updated_item["prompt"] = new_prefix + prompt[orig_char_len:]
+        else:
+            char_len = item.get("block0_char_len")
+            if isinstance(char_len, bool) or not isinstance(char_len, int) or char_len < 1 or char_len > len(prompt):
+                raise ArtifactValidationError(f"warmup item {item.get('request_id')} missing valid block0_char_len")
+            _, new_prefix = _next_reroll_block0(
+                safe_token_ids, id_to_text, block_size, round_id, f"warm:{item['request_id']}", used_blocks,
+            )
+            updated_item["prompt"] = new_prefix + prompt[char_len:]
+        rerolled_warmup.append(updated_item)
+
+    write_jsonl(output_path, rerolled_requests, overwrite=True)
+    return rerolled_warmup, {
+        "runtime_requests_path": str(output_path),
+        "group_block0_sha256": group_new_sha256,
+    }
+
+
 def run_scenario(
     scenario_path: Path | str,
     aisbench_config: Path | str | None = None,
     *,
     execution_timestamp: str | None = None,
     progress=None,
+    round_id: str | None = None,
 ) -> dict[str, Any]:
     """执行一次完整的前缀缓存基准测试（precheck→reset→warmup→正式跑→对比）。
 
@@ -537,14 +847,88 @@ def run_scenario(
     logger.info("[runtime] phase=precheck dispatch")
     runtime["precheck"] = client.precheck()
     runtime["phases"].append("precheck")
-    # 继承 prepare 阶段的理论告警，并叠加 reset 的说明。
-    warnings = list(analysis.get("warnings", []))
-    logger.info("[runtime] prepare_analysis loaded theoretical_hit_rate=%s existing_warnings=%s", analysis.get("theoretical_hit_rate"), warnings)
-    warnings.extend(client.reset())
-    runtime["phases"].append("reset")
+    # 继承 prepare 阶段的理论告警，隔离历史轮次的运行时告警。
+    if "prepare_warnings" in analysis:
+        prepare_warnings = list(analysis["prepare_warnings"])
+    else:
+        prepare_warnings = [
+            item for item in analysis.get("warnings", [])
+            if item.get("code") not in _RUNTIME_WARNING_CODES
+        ]
+    warnings = list(prepare_warnings)
+    logger.info("[runtime] prepare_analysis loaded theoretical_hit_rate=%s prepare_warnings=%s", analysis.get("theoretical_hit_rate"), warnings)
+
+    configured_isolation = scenario.cache_isolation
+    active_round_id = round_id or f"{new_execution_timestamp()}_{uuid.uuid4().hex[:8]}"
+    round_dir = paths.analysis.parent / "runs" / active_round_id
+    round_analysis_path = round_dir / paths.analysis.name
+    active_cache_salt: str | None = None
+    runtime_requests_path: Path | None = None
+    warmup_plan = manifest["warmup"]["plan"]
+    isolation_info: dict[str, Any] = {
+        "configured": configured_isolation,
+        "round_id": active_round_id,
+    }
+
+    if configured_isolation == "reset":
+        warnings.extend(client.reset())
+        runtime["phases"].append("reset")
+        isolation_info["effective"] = "reset"
+    elif configured_isolation == "none":
+        warnings.append({
+            "code": "CACHE_ISOLATION_NONE",
+            "message": "cross-round cache isolation disabled by configuration",
+        })
+        runtime["phases"].append("isolation:none")
+        isolation_info["effective"] = "none"
+    elif configured_isolation == "block0_reroll":
+        runtime_requests_path = round_dir / f"{scenario.run_id}.runtime_requests.jsonl"
+        warmup_plan, reroll_meta = _build_block0_reroll_round(
+            manifest, manifest_path, active_round_id, runtime_requests_path,
+        )
+        runtime["phases"].append("isolation:block0_reroll")
+        isolation_info["effective"] = "block0_reroll"
+        isolation_info.update(reroll_meta)
+    elif configured_isolation in {"cache_salt", "auto"}:
+        probe = client.probe_cache_salt(scenario.block_size, active_round_id)
+        isolation_info["probe"] = probe
+        if probe["supported"]:
+            active_cache_salt = f"{scenario.run_id}:{active_round_id}"
+            runtime["phases"].append("isolation:cache_salt")
+            isolation_info["effective"] = "cache_salt"
+            isolation_info["cache_salt"] = active_cache_salt
+        elif configured_isolation == "cache_salt":
+            raise RuntimeCapabilityError(
+                f"server does not support cache_salt ({probe['reason']})"
+            )
+        else:
+            slots = manifest.get("cache_isolation_slots")
+            if not isinstance(slots, dict) or not slots.get("supported"):
+                raise RuntimeCapabilityError(
+                    f"server does not support cache_salt ({probe['reason']}), and prepared artifacts lack "
+                    "block0_reroll slots; re-run prepare with service.cache_isolation='auto' or 'block0_reroll'"
+                )
+            runtime_requests_path = round_dir / f"{scenario.run_id}.runtime_requests.jsonl"
+            warmup_plan, reroll_meta = _build_block0_reroll_round(
+                manifest, manifest_path, active_round_id, runtime_requests_path,
+            )
+            warnings.append({
+                "code": "CACHE_ISOLATION_FALLBACK",
+                "configured": "auto",
+                "effective": "block0_reroll",
+                "probe_reason": probe["reason"],
+            })
+            runtime["phases"].append("isolation:block0_reroll")
+            isolation_info["effective"] = "block0_reroll"
+            isolation_info.update(reroll_meta)
+    runtime["cache_isolation"] = isolation_info
+
     if scenario.cache_mode == "warmup":
-        logger.info("[runtime] phase=warmup dispatch plan_items=%d", len(manifest["warmup"]["plan"]))
-        runtime["warmup"] = client.warm_every_group_rank(manifest["warmup"]["plan"])
+        logger.info("[runtime] phase=warmup dispatch plan_items=%d cache_salt=%s", len(warmup_plan), bool(active_cache_salt))
+        if active_cache_salt is not None:
+            runtime["warmup"] = client.warm_every_group_rank(warmup_plan, cache_salt=active_cache_salt)
+        else:
+            runtime["warmup"] = client.warm_every_group_rank(warmup_plan)
         runtime["phases"].append("warmup")
     else:
         logger.info("[runtime] phase=warmup skipped cache_mode=%s", scenario.cache_mode)
@@ -560,10 +944,26 @@ def run_scenario(
     if not config_path.is_absolute():
         config_path = (scenario.source_path.parent / config_path).resolve()
     # 渲染静态 AISBench 配置，并以子进程运行 perf 模式。
-    generated = render_aisbench_config(config_path, scenario)
+    if active_cache_salt is not None or runtime_requests_path is not None:
+        generated = render_aisbench_config(
+            config_path,
+            scenario,
+            cache_salt=active_cache_salt,
+            runtime_requests_path=runtime_requests_path,
+        )
+    else:
+        generated = render_aisbench_config(config_path, scenario)
     env = os.environ.copy()
     env["AISBENCH_PREFIX_CACHE_SCENARIO"] = str(scenario.source_path)
     env["AISBENCH_PREFIX_CACHE_MANIFEST"] = str(manifest_path)
+    if active_cache_salt is not None:
+        env["AISBENCH_PREFIX_CACHE_CACHE_SALT"] = active_cache_salt
+    else:
+        env.pop("AISBENCH_PREFIX_CACHE_CACHE_SALT", None)
+    if runtime_requests_path is not None:
+        env["AISBENCH_PREFIX_CACHE_RUNTIME_REQUESTS"] = str(runtime_requests_path)
+    else:
+        env.pop("AISBENCH_PREFIX_CACHE_RUNTIME_REQUESTS", None)
     work_dir = scenario.section("aisbench").get("work_dir")
     if work_dir:
         work_dir_path = Path(work_dir)
@@ -642,8 +1042,12 @@ def run_scenario(
         "theory_actual_signed_difference_pp": signed_difference_pp,
         "theory_actual_absolute_difference_pp": difference_pp,
         "validation": validation,
+        "prepare_warnings": prepare_warnings,
         "warnings": warnings,
     })
+    if configured_isolation != "reset":
+        runtime["cache_isolation"]["round_analysis_path"] = str(round_analysis_path)
+        write_json(round_analysis_path, analysis, overwrite=True)
     write_json(analysis_path, analysis, overwrite=True)
     logger.info(
         "[runtime] run_scenario complete status=%s phases=%s actual_hit_rate=%s theory_hit_rate=%.6f difference_pp=%s warnings=%s analysis_path=%s",
@@ -658,6 +1062,8 @@ def run_scenario(
     # Return the artifact location for concise CLI output without persisting a
     # self-referential path inside analysis.json itself.
     analysis["analysis"] = str(analysis_path)
+    if configured_isolation != "reset":
+        analysis["round_analysis"] = str(round_analysis_path)
     return analysis
 
 

@@ -429,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(_format_run_summary_heading(result))
                 print(_format_run_summary_table(result))
                 print(f"[INFO] Detailed analysis is available at: {result.get('analysis', 'N/A')}")
+                if result.get("round_analysis"):
+                    print(f"[INFO] Round archive is available at: {result['round_analysis']}")
             else:
                 if args.config is not None:
                     raise PrefixCacheError("run --config is only supported for text mode")
@@ -436,6 +438,17 @@ def main(argv: list[str] | None = None) -> int:
                 tokenizer = scenario.section("tokenizer")
                 dataset_cfg = scenario.section("aisbench")["dataset"]
                 model_cfg = scenario.section("aisbench")["model"]
+                mm_isolation_kwargs = (
+                    {
+                        "cache_isolation": service["cache_isolation"],
+                        "metrics_url": service["metrics_url"],
+                        "dp_size": scenario.dp_size,
+                        "timeout_seconds": float(service.get("timeout_seconds", 30)),
+                        "engine_label_map": service.get("engine_label_map"),
+                    }
+                    if service.get("cache_isolation", "reset") != "reset"
+                    else {}
+                )
                 result = run_multimodal_benchmark(
                     manifest_path=manifest_path,
                     scenarios=manifest["datasets"],
@@ -454,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
                     model_abbr=model_cfg["abbr"],
                     model_attr=model_cfg["attr"],
                     model_max_out_len=model_cfg["max_out_len"],
+                    **mm_isolation_kwargs,
                 )
                 logger.info("[cli] run mode=%s returned result=%s", mode, result)
                 print(json.dumps(result, ensure_ascii=False, indent=2))

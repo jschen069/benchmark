@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable
 
 from . import __version__
 from .artifacts import sha256_file, write_json, write_jsonl
-from .errors import ArtifactValidationError, PrefixCacheError
+from .errors import ArtifactValidationError, PrefixCacheError, RuntimeCapabilityError
 from .generation import load_gsm8k, normalize_question
 from .multimodal_aisbench_config import DEFAULT_OUTPUT_TOKENS, build_aisbench_config
 
@@ -623,10 +623,52 @@ def run_multimodal_benchmark(
     model_abbr: str | None = None,
     model_attr: str = "service",
     model_max_out_len: int | None = None,
+    cache_isolation: str = "reset",
+    metrics_url: str | None = None,
+    dp_size: int = 1,
+    timeout_seconds: float = 30.0,
+    engine_label_map: dict[str, Any] | None = None,
+    round_id: str | None = None,
 ) -> list[dict[str, Any]]:
     manifest_file = Path(manifest_path).resolve()
     validation = validate_multimodal_manifest(manifest_file)
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    effective_generation_kwargs = deepcopy(generation_kwargs) if generation_kwargs is not None else None
+    if cache_isolation == "block0_reroll":
+        raise RuntimeCapabilityError(
+            "service.cache_isolation='block0_reroll' is not supported in multimodal mode"
+        )
+    if cache_isolation in {"cache_salt", "auto"}:
+        import uuid
+        from .runtime import VLLMClient
+        from .scenario import Scenario, new_execution_timestamp
+
+        if not metrics_url:
+            raise RuntimeCapabilityError("service.metrics_url is required to probe cache_salt")
+        active_round_id = round_id or f"{new_execution_timestamp()}_{uuid.uuid4().hex[:8]}"
+        probe_scenario = Scenario(
+            manifest_file,
+            {
+                "service": {
+                    "inference_url": inference_url,
+                    "metrics_url": metrics_url,
+                    "model": model,
+                    "dp_size": dp_size,
+                    "timeout_seconds": timeout_seconds,
+                    "api_key": api_key,
+                    "engine_label_map": engine_label_map or {},
+                }
+            },
+        )
+        probe = VLLMClient(probe_scenario).probe_cache_salt(16, active_round_id, chat=True)
+        if not probe["supported"]:
+            raise RuntimeCapabilityError(
+                f"multimodal server does not support cache_salt ({probe['reason']}); "
+                "block0_reroll fallback is only supported in text mode"
+            )
+        if effective_generation_kwargs is None:
+            effective_generation_kwargs = {"temperature": 0, "ignore_eos": True}
+        effective_generation_kwargs["cache_salt"] = f"{manifest['run_id']}:{active_round_id}"
     root = Path(work_dir).resolve()
     results = []
     selected = list(scenarios)
@@ -665,7 +707,7 @@ def run_multimodal_benchmark(
                 api_key=api_key,
                 stream=stream,
                 retry=retry,
-                generation_kwargs=generation_kwargs,
+                generation_kwargs=effective_generation_kwargs,
                 pred_role=pred_role,
                 model_abbr=model_abbr or f"{manifest['run_id']}-vllm",
                 model_attr=model_attr,

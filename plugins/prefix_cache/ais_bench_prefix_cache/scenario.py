@@ -25,7 +25,7 @@ _ALLOWED = {
     "prefix_cache.groups": {"count", "assignment", "overrides"},
     "prefix_cache.groups.assignment": {"mode", "exponent", "weights"},
     "prefix_cache.order": {"strategy"},
-    "service": {"inference_url", "metrics_url", "reset_url", "model", "dp_size", "assume_empty_cache", "engine_label_map", "timeout_seconds", "api_key", "poll_interval_seconds"},
+    "service": {"inference_url", "metrics_url", "reset_url", "model", "dp_size", "assume_empty_cache", "cache_isolation", "engine_label_map", "timeout_seconds", "api_key", "poll_interval_seconds"},
     "validation": {"target_warning_pp", "actual_warning_pp"},
     "aisbench": {"config", "work_dir", "extra_args", "dataset", "model"},
     "aisbench.dataset": {"abbr", "input_columns", "output_column", "prompt_template", "pred_role"},
@@ -43,6 +43,7 @@ _MODES = {
     "assignment": {"uniform", "zipf", "weights"},
     "order": {"sequential", "within_group_shuffle", "interleave", "global_shuffle", "input_len_asc"},
     "cache": {"cold", "warmup"},
+    "cache_isolation": {"reset", "auto", "cache_salt", "block0_reroll", "none"},
 }
 
 
@@ -240,6 +241,10 @@ class Scenario:
     @property
     def dp_size(self) -> int:
         return self.data["service"]["dp_size"]
+
+    @property
+    def cache_isolation(self) -> str:
+        return self.data["service"]["cache_isolation"]
 
     def section(self, name: str) -> dict[str, Any]:
         """按段名取配置，如 scenario.section("service")。"""
@@ -465,6 +470,11 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     service["dp_size"] = _positive(service.get("dp_size", 1), "service.dp_size")
     service.setdefault("reset_url", None)
     service.setdefault("assume_empty_cache", False)
+    service.setdefault("cache_isolation", "reset")
+    if service["cache_isolation"] not in _MODES["cache_isolation"]:
+        raise ScenarioValidationError(
+            f"service.cache_isolation must be one of {sorted(_MODES['cache_isolation'])}"
+        )
     service.setdefault("engine_label_map", {})
     service.setdefault("timeout_seconds", 30)
     service.setdefault("api_key", "")
@@ -565,6 +575,11 @@ def validate_scenario_mode(scenario: Scenario, mode: str) -> None:
         raise ScenarioValidationError("prepare mode must be 'text' or 'mm'")
     if mode == "text":
         return
+    if scenario.section("service").get("cache_isolation") == "block0_reroll":
+        raise ScenarioValidationError(
+            "service.cache_isolation='block0_reroll' is only supported in text mode; "
+            "use 'cache_salt', 'auto', or 'reset'"
+        )
     multimodal = scenario.section("multimodal")
     if not multimodal.get("mmmu_parquet_dir"):
         raise ScenarioValidationError(

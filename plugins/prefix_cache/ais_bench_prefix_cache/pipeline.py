@@ -29,6 +29,7 @@ from .generation import (
     build_unique_seed,
     build_unique_seed_tokens,
     find_boundary_safe_token_ids,
+    find_pairwise_safe_token_ids,
     load_gsm8k,
     order_indices,
     select_gsm8k,
@@ -309,6 +310,8 @@ def _source_case_tokens_by_group(
     tokenizer: Any,
     canonical: dict[str, CanonicalPrefix],
     group_pools: dict[str, list[GSMRecord]],
+    *,
+    block0_reserved_tokens: int = 0,
 ) -> dict[str, tuple[int, ...]]:
     """Tokenize the single corpus case backing each group's canonical prefix.
 
@@ -341,7 +344,9 @@ def _source_case_tokens_by_group(
             )
         token_ids = tuple(tokenizer.encode(record.question, add_special_tokens=False))
         overlap = min(len(prefix.token_ids), len(token_ids))
-        if prefix.token_ids[:overlap] != token_ids[:overlap]:
+        if overlap > block0_reserved_tokens and (
+            prefix.token_ids[block0_reserved_tokens:overlap] != token_ids[block0_reserved_tokens:overlap]
+        ):
             raise ArtifactValidationError(
                 f"canonical prefix for {group} does not start with source case {line_index}"
             )
@@ -370,6 +375,9 @@ def _generate_request_plans(
     seed_length: int,
     progress: Callable[[int, int], None] | None,
     source_case_tokens: dict[str, tuple[int, ...]] | None = None,
+    *,
+    block_size: int = 0,
+    reserve_block0_slot: bool = False,
 ) -> tuple[list[RequestPlan], CorpusTokenCache]:
     """Construct every prompt and its immutable request plan."""
     count = len(request_ids)
@@ -403,6 +411,14 @@ def _generate_request_plans(
             boundary_repairs=repairs,
         )
         suffix_padding = sum(detail["padding_tokens"] for detail in repairs if detail["region"] == "suffix")
+        block0_char_len: int | None = None
+        if reserve_block0_slot:
+            if len(tokens) < block_size:
+                raise ArtifactValidationError(f"prompt {request_id} is shorter than block_size {block_size}")
+            block0_text = tokenizer.decode(tokens[:block_size], skip_special_tokens=False)
+            if not text.startswith(block0_text):
+                raise ArtifactValidationError(f"prompt text does not preserve block0 boundary for {request_id}")
+            block0_char_len = len(block0_text)
         seed_hash = hashlib.sha256(str(seeds[request_id]).encode()).hexdigest()
         plan = RequestPlan(
             request_id, index, group, occurrence, ranks[index], lanes[index],
@@ -412,6 +428,7 @@ def _generate_request_plans(
             request_random_seed=request_random_seeds[request_id],
             suffix_padding_tokens=suffix_padding,
             boundary_repairs=tuple(repairs),
+            block0_char_len=block0_char_len,
         )
         plans.append(plan)
         logger.info(
@@ -449,6 +466,9 @@ def _build_warmup_plan(
     safe_ids: list[int],
     seed_length: int,
     seed: int,
+    *,
+    reserve_block0_slot: bool = False,
+    block_size: int = 0,
 ) -> list[dict[str, Any]]:
     """Build one non-statistical warmup request for every group and DP rank."""
     if scenario.cache_mode != "warmup":
@@ -473,7 +493,7 @@ def _build_warmup_plan(
                 request_id, [], max_by_group[group] + seed_length,
                 safe_ids, seed_length, seed + 6,
             )
-            warmup_plan.append({
+            warmup_item: dict[str, Any] = {
                 "request_id": request_id,
                 "group_id": group,
                 "dp_rank": rank,
@@ -482,7 +502,15 @@ def _build_warmup_plan(
                 "shared_prefix_tokens": max_by_group[group],
                 "max_tokens": 1,
                 "included_in_formal_statistics": False,
-            })
+            }
+            if reserve_block0_slot:
+                if len(tokens) < block_size:
+                    raise ArtifactValidationError(f"warmup prompt {request_id} is shorter than block_size {block_size}")
+                block0_text = tokenizer.decode(tokens[:block_size], skip_special_tokens=False)
+                if not prompt.startswith(block0_text):
+                    raise ArtifactValidationError(f"warmup prompt text does not preserve block0 boundary for {request_id}")
+                warmup_item["block0_char_len"] = len(block0_text)
+            warmup_plan.append(warmup_item)
             logger.info(
                 "[prepare] warmup plan request_id=%s group=%s dp_rank=%d input_tokens=%d shared_prefix_tokens=%d",
                 request_id, group, rank, len(tokens), max_by_group[group],
@@ -579,13 +607,14 @@ def _build_prepared_manifest(
     absolute_difference_pp: float,
     warmup_plan: list[dict[str, Any]],
     paths: ArtifactPaths,
+    cache_isolation_slots: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the auditable prepare-stage Manifest without persisting secrets."""
     manifest_effective = copy.deepcopy(effective)
     configured_api_key = bool(manifest_effective["service"].pop("api_key", ""))
     manifest_effective["service"]["api_key_configured"] = configured_api_key
     logger.info("[prepare] configured_api_key=%s", configured_api_key)
-    return {
+    manifest = {
         "schema_version": "1.0",
         "plugin_version": __version__,
         "benchmark_mode": "text",
@@ -674,6 +703,9 @@ def _build_prepared_manifest(
             },
         },
     }
+    if cache_isolation_slots is not None:
+        manifest["cache_isolation_slots"] = cache_isolation_slots
+    return manifest
 
 
 def _write_prepared_manifest(
@@ -775,26 +807,37 @@ def prepare_scenario(
     tokenizer = (tokenizer_loader or _tokenizer_loader)(scenario)
     logger.info("[prepare] tokenizer=%s vocab_size=%d", f"{tokenizer.__class__.__module__}.{tokenizer.__class__.__qualname__}", len(tokenizer))
     safe_ids = find_boundary_safe_token_ids(tokenizer, max(2, min(64, len(tokenizer))))
+    reserve_block0_slot = scenario.cache_isolation in {"auto", "block0_reroll"}
+    slot_safe_ids = find_pairwise_safe_token_ids(tokenizer, safe_ids) if reserve_block0_slot else safe_ids
     canonical = build_canonical_prefixes(
         tokenizer, group_sources, max_by_group, scenario.block_size,
         prefix_lengths={group: sorted(lengths) for group, lengths in prefix_lengths.items()},
         safe_ids=safe_ids,
+        reserve_block0_slot=reserve_block0_slot,
+        random_seed=seed,
     )
     logger.info("[prepare] canonical=%s", {group: {"sha256": item.sha256, "tokens": len(item.token_ids), "source_count": len(item.gsm_indices), "source_preview": item.gsm_indices[:5], "boundary_repairs": len(item.boundary_repairs)} for group, item in canonical.items()})
     source_case_tokens = (
-        _source_case_tokens_by_group(tokenizer, canonical, group_pools)
+        _source_case_tokens_by_group(
+            tokenizer,
+            canonical,
+            group_pools,
+            block0_reserved_tokens=scenario.block_size if reserve_block0_slot else 0,
+        )
         if corpus_cfg.get("suffix_mode") == "source_tail"
         else None
     )
-    logger.info("[prepare] safe_ids count=%d safe_ids=%s", len(safe_ids), safe_ids)
+    logger.info("[prepare] safe_ids count=%d safe_ids=%s reserve_block0_slot=%s", len(safe_ids), safe_ids, reserve_block0_slot)
     # 阶段7：为每条请求生成唯一 seed，再按 shared_prefix + seed + 自然后缀拼 prompt。
     request_ids, request_random_seeds, seeds = _build_request_seed_material(
-        tokenizer, safe_ids, count, seed_length, seed,
+        tokenizer, slot_safe_ids, count, seed_length, seed,
     )
     plans, corpus_token_cache = _generate_request_plans(
         tokenizer, canonical, group_pools, solve, groups, ranks, lanes,
         input_lengths, output_lengths, request_ids, request_random_seeds,
-        seeds, safe_ids, seed_length, progress, source_case_tokens,
+        seeds, slot_safe_ids, seed_length, progress, source_case_tokens,
+        block_size=scenario.block_size,
+        reserve_block0_slot=reserve_block0_slot,
     )
     warm_watermarks = max_by_group if scenario.cache_mode == "warmup" else None
     logger.info("[prepare] warm_watermarks=%s", warm_watermarks)
@@ -829,7 +872,30 @@ def prepare_scenario(
     write_jsonl(paths.requests, request_rows, overwrite)
     warmup_plan = _build_warmup_plan(
         scenario, tokenizer, canonical, max_by_group,
-        safe_ids, seed_length, seed,
+        slot_safe_ids, seed_length, seed,
+        reserve_block0_slot=reserve_block0_slot,
+        block_size=scenario.block_size,
+    )
+    cache_isolation_slots = (
+        {
+            "supported": True,
+            "block_size": scenario.block_size,
+            "safe_token_ids": list(slot_safe_ids),
+            "safe_token_texts": [
+                tokenizer.decode([token_id], skip_special_tokens=False)
+                for token_id in slot_safe_ids
+            ],
+            "group_block0": {
+                group: {
+                    "token_ids": list(item.token_ids[:scenario.block_size]),
+                    "text": tokenizer.decode(item.token_ids[:scenario.block_size], skip_special_tokens=False),
+                    "char_len": len(tokenizer.decode(item.token_ids[:scenario.block_size], skip_special_tokens=False)),
+                }
+                for group, item in canonical.items()
+            },
+        }
+        if reserve_block0_slot
+        else None
     )
     # 阶段10：生成告警（目标不可达 / 命中率偏差）并写 analysis.json。
     signed_difference_pp, absolute_difference_pp, warnings, validation_status = _prepare_validation(
@@ -854,6 +920,7 @@ def prepare_scenario(
         minimum_non_shared_length=minimum_non_shared_length,
         validation_status=validation_status, signed_difference_pp=signed_difference_pp,
         absolute_difference_pp=absolute_difference_pp, warmup_plan=warmup_plan, paths=paths,
+        cache_isolation_slots=cache_isolation_slots,
     )
     logger.info("[prepare] manifest status=%s requests=%d groups=%d path=%s", manifest["status"], count, len(canonical), paths.manifest)
     _write_prepared_manifest(paths, manifest, overwrite, scenario)

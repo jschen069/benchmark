@@ -94,6 +94,9 @@ def build_dataset_config(scenario_path: str | Path) -> dict:
         ),
         eval_cfg=dict(evaluator=dict(type=AccEvaluator), pred_role=dataset_cfg["pred_role"]),
     )
+    runtime_requests_path = os.environ.get("AISBENCH_PREFIX_CACHE_RUNTIME_REQUESTS")
+    if runtime_requests_path:
+        result["runtime_requests_path"] = runtime_requests_path
     logger.info(
         "[aisbench-config] build_dataset_config complete abbr=%s run_id=%s requests_path=%s full_path=%s manifest_path=%s input_columns=%s output_column=%s prompt_template=%s pred_role=%s",
         result["abbr"],
@@ -141,6 +144,9 @@ def build_model_config(scenario_path: str | Path) -> dict:
         generation_kwargs=copy.deepcopy(model_cfg["generation_kwargs"]),
         batch_size=model_cfg["batch_size"],
     )
+    cache_salt = os.environ.get("AISBENCH_PREFIX_CACHE_CACHE_SALT")
+    if cache_salt:
+        result["generation_kwargs"]["cache_salt"] = cache_salt
     logger.info(
         "[aisbench-config] build_model_config complete abbr=%s attr=%s model=%s tokenizer_path=%s inference_url=%s stream=%s max_out_len=%d retry=%d batch_size=%d generation_kwargs_keys=%s api_key_configured=%s",
         result["abbr"],
