@@ -134,8 +134,56 @@ def _format_skipped_pods_warning(analysis: dict) -> str | None:
     return f"[WARNING] Skipped pods ({len(skipped)}): {', '.join(str(pod) for pod in skipped)}"
 
 
+def _format_spec_decode_pod_table(analysis: dict) -> str | None:
+    """Render per-Decode-pod speculative decoding table; hidden when unavailable or inactive."""
+    actual = analysis.get("actual")
+    spec = actual.get("spec_decode") if isinstance(actual, dict) else None
+    if not isinstance(spec, dict) or spec.get("status") in {"unavailable", "no_activity"}:
+        return None
+    by_pod = spec.get("by_pod")
+    if not isinstance(by_pod, dict) or not by_pod:
+        return None
+    has_mean_len = any(
+        isinstance(stats, dict) and stats.get("mean_acceptance_length") is not None
+        for stats in by_pod.values()
+    )
+    headers: tuple[str, ...] = (
+        ("Decode Pod", "Draft Tokens", "Accepted Tokens", "Acceptance Rate", "Mean Accept Len")
+        if has_mean_len
+        else ("Decode Pod", "Draft Tokens", "Accepted Tokens", "Acceptance Rate")
+    )
+    rows: list[tuple[str, ...]] = []
+    for pod in sorted(by_pod):
+        stats = by_pod[pod] if isinstance(by_pod[pod], dict) else {}
+        base = (
+            str(pod),
+            str(stats.get("draft_tokens", "N/A")) if stats.get("draft_tokens") is not None else "N/A",
+            str(stats.get("accepted_tokens", "N/A")) if stats.get("accepted_tokens") is not None else "N/A",
+            _format_hit_rate(stats.get("draft_acceptance_rate")),
+        )
+        if has_mean_len:
+            mean_len = stats.get("mean_acceptance_length")
+            base = (*base, f"{float(mean_len):.2f}" if mean_len is not None else "N/A")
+        rows.append(base)
+    return _render_table(headers, rows)
+
+
+def _format_skipped_decode_pods_warning(analysis: dict) -> str | None:
+    """Format a warning line when any Decode pod was skipped during spec-decode aggregation."""
+    actual = analysis.get("actual")
+    spec = actual.get("spec_decode") if isinstance(actual, dict) else None
+    skipped = spec.get("skipped_pods") if isinstance(spec, dict) else None
+    if not skipped:
+        return None
+    already_reported = set(actual.get("skipped_pods") or ()) if isinstance(actual, dict) else set()
+    remaining = [str(pod) for pod in skipped if pod not in already_reported]
+    if not remaining:
+        return None
+    return f"[WARNING] Skipped decode pods ({len(remaining)}): {', '.join(remaining)}"
+
+
 def _format_run_summary_table(analysis: dict) -> str:
-    """Render the overall Prefix Cache metrics as a two-column table."""
+    """Render the overall Prefix Cache (and optional spec decode) metrics as a two-column table."""
     actual = analysis.get("actual")
     actual_hit_rate = actual.get("global_hit_rate") if isinstance(actual, dict) else None
     rows = [
@@ -145,6 +193,15 @@ def _format_run_summary_table(analysis: dict) -> str:
     ]
     if isinstance(actual, dict) and actual.get("global_external_hit_rate") is not None:
         rows.append(("Overall External Hit Rate", _format_hit_rate(actual["global_external_hit_rate"])))
+    spec = actual.get("spec_decode") if isinstance(actual, dict) else None
+    if isinstance(spec, dict) and spec.get("global_draft_acceptance_rate") is not None:
+        rows.append(
+            ("Overall Spec Acceptance Rate", _format_hit_rate(spec["global_draft_acceptance_rate"]))
+        )
+        if spec.get("global_mean_acceptance_length") is not None:
+            rows.append(
+                ("Overall Spec Mean Accept Len", f"{float(spec['global_mean_acceptance_length']):.2f}")
+            )
     rows.extend([
         (
             "Theory vs Actual Difference",
@@ -496,6 +553,12 @@ def main(argv: list[str] | None = None) -> int:
                     skipped_warning = _format_skipped_pods_warning(result)
                     if skipped_warning:
                         print(skipped_warning)
+                    spec_pod_table = _format_spec_decode_pod_table(result)
+                    if spec_pod_table:
+                        print(spec_pod_table)
+                    skipped_decode_warning = _format_skipped_decode_pods_warning(result)
+                    if skipped_decode_warning:
+                        print(skipped_decode_warning)
                     print(_format_run_summary_table(result))
                     print(f"[INFO] Detailed analysis is available at: {result.get('analysis', 'N/A')}")
                     if result.get("round_analysis"):
@@ -520,6 +583,12 @@ def main(argv: list[str] | None = None) -> int:
                 tokenizer = scenario.section("tokenizer")
                 dataset_cfg = scenario.section("aisbench")["dataset"]
                 model_cfg = scenario.section("aisbench")["model"]
+                raw_bs = tokenizer.get("block_size")
+                mm_block_size = (
+                    raw_bs
+                    if isinstance(raw_bs, int) and not isinstance(raw_bs, bool) and raw_bs > 0
+                    else 16
+                )
                 mm_isolation_kwargs = (
                     {
                         "cache_isolation": service["cache_isolation"],
@@ -527,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
                         "dp_size": scenario.dp_size,
                         "timeout_seconds": float(service.get("timeout_seconds", 30)),
                         "engine_label_map": service.get("engine_label_map"),
+                        "block_size": mm_block_size,
                     }
                     if service.get("cache_isolation", "reset") != "reset"
                     else {}
@@ -550,6 +620,8 @@ def main(argv: list[str] | None = None) -> int:
                     model_attr=model_cfg["attr"],
                     model_max_out_len=model_cfg["max_out_len"],
                     request_rate=model_cfg["request_rate"],
+                    bypass_proxy=service.get("bypass_proxy", True),
+                    metrics_urls=service.get("metrics_urls"),
                     **mm_isolation_kwargs,
                 )
                 if args.repeat == 1:

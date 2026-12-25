@@ -17,23 +17,30 @@ from ais_bench_prefix_cache.artifacts import artifact_paths
 from ais_bench_prefix_cache.cli import (
     _format_pod_summary_table,
     _format_run_summary_table,
+    _format_skipped_decode_pods_warning,
     _format_skipped_pods_warning,
+    _format_spec_decode_pod_table,
     main,
 )
 from ais_bench_prefix_cache.config import build_model_config
 from ais_bench_prefix_cache.errors import PrefixCacheError, RuntimeCapabilityError, ScenarioValidationError
 from ais_bench_prefix_cache.generation import order_indices
 from ais_bench_prefix_cache.metrics import (
+    MetricSnapshot,
+    RankMetrics,
     diff_metrics,
+    diff_spec_decode,
     merge_pod_snapshots,
     metrics_to_dict,
+    parse_decode_pod_metrics,
     parse_metrics,
     parse_pod_metrics,
     snapshot_to_dict,
+    spec_decode_to_dict,
 )
-from ais_bench_prefix_cache.multimodal import report_performance
+from ais_bench_prefix_cache.multimodal import report_performance, run_multimodal_benchmark
 from ais_bench_prefix_cache.multimodal_aisbench_config import build_aisbench_config, create_aisbench_config
-from ais_bench_prefix_cache.runtime import VLLMClient
+from ais_bench_prefix_cache.runtime import VLLMClient, _append_no_proxy_hosts
 from ais_bench_prefix_cache.scenario import load_scenario
 from tests.test_aisbench_adapters import (
     _FakeOutput,
@@ -681,12 +688,13 @@ class ReportDerivedAndCsvTest(unittest.TestCase):
             writer.writerow(["E2EL", "total", "6044.8 ms", "8000.0 ms"])
             writer.writerow(["InputTokens", "total", "140.0", "140.0"])
             writer.writerow(["OutputTokens", "total", "512.0", "512.0"])
+            writer.writerow(["OutputTokenThroughput", "total", "33.0868 token/s", "35.1902 token/s"])
+            writer.writerow(["PrefillTokenThroughput", "total", "3970.7938 token/s", "4409.4052 token/s"])
         json_path = perf_dir / f"{abbr}.json"
         json_path.write_text(json.dumps({
             "Output Token Throughput": {"total": out_tp},
             "Total Token Throughput": {"total": total_tp},
             "Input Token Throughput": {"total": "23.1604 token/s"},
-            "Prefill Token Throughput": {"total": "100.125 token/s"},
             "Request Throughput": {"total": qps},
             "Concurrency": {"total": "3.25"},
             "Max Concurrency": {"total": "5"},
@@ -726,6 +734,9 @@ class ReportDerivedAndCsvTest(unittest.TestCase):
             self.assertAlmostEqual(r1["derived"]["single_e2e_throughput"], 200.0)
             self.assertAlmostEqual(r1["derived"]["qps"], 2.5)
             self.assertAlmostEqual(r1["derived"]["qpm"], 150.0)
+            self.assertNotIn("prefill_token_throughput", r1["derived"])
+            self.assertEqual(r1["metrics"]["OutputTokenThroughput"]["Average"], "33.0868 token/s")
+            self.assertEqual(r1["metrics"]["PrefillTokenThroughput"]["Average"], "3970.7938 token/s")
 
             r2 = report_performance(work2, "ds-run2", npu_num=4, append_csv=summary_csv)
             self.assertAlmostEqual(r2["derived"]["single_output_throughput"], 300.0)
@@ -734,6 +745,10 @@ class ReportDerivedAndCsvTest(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[0]["actual_hit_rate"], "0.58")
             self.assertEqual(rows[0]["external_hit_rate"], "0.25")
+            self.assertEqual(rows[0]["OutputTokenThroughput_avg"], "33.0868")
+            self.assertEqual(rows[0]["OutputTokenThroughput_P90"], "35.1902")
+            self.assertEqual(rows[0]["PrefillTokenThroughput_avg"], "3970.7938")
+            self.assertEqual(rows[0]["PrefillTokenThroughput_P90"], "4409.4052")
             self.assertEqual(rows[1]["single_output_throughput"], "300.0")
 
             with self.assertRaisesRegex(PrefixCacheError, "npu_num"):
@@ -885,6 +900,773 @@ class RepeatRunCliTest(unittest.TestCase):
                 code = main(["run", "--scenario", str(scenario_path), "--repeat", "0"])
             self.assertEqual(code, 2)
             self.assertIn("--repeat must be a positive integer", stderr.getvalue())
+
+
+class PDRoleSeparationAndBypassProxyTest(unittest.TestCase):
+    def test_scenario_metrics_urls_role_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = write_case(Path(folder))
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["service"]["metrics_urls"] = [
+                "10.0.0.1:8000",
+                {"url": "179.165.1.2:8005", "role": "prefill"},
+                {"url": "179.165.1.3:8005", "role": "decode"},
+                {"url": "[fd00::14]:8006"},
+            ]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            urls = load_scenario(source).section("service")["metrics_urls"]
+            self.assertEqual(urls, [
+                "http://10.0.0.1:8000/metrics",
+                {"url": "http://179.165.1.2:8005/metrics", "role": "prefill"},
+                {"url": "http://179.165.1.3:8005/metrics", "role": "decode"},
+                {"url": "http://[fd00::14]:8006/metrics", "role": "both"},
+            ])
+
+            # Reject unknown field inside object.
+            raw["service"]["metrics_urls"] = [{"url": "10.0.0.1:8000", "role": "prefill", "extra": 1}]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ScenarioValidationError, "unknown field"):
+                load_scenario(source)
+
+            # Reject invalid role.
+            raw["service"]["metrics_urls"] = [{"url": "10.0.0.1:8000", "role": "router"}]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ScenarioValidationError, "role must be one of"):
+                load_scenario(source)
+
+            # Reject duplicate normalized URL.
+            raw["service"]["metrics_urls"] = [
+                "10.0.0.1:8000",
+                {"url": "http://10.0.0.1:8000/metrics", "role": "decode"},
+            ]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ScenarioValidationError, "duplicate metrics endpoint"):
+                load_scenario(source)
+
+            # Reject decode-only list (no prefill/both endpoint).
+            raw["service"]["metrics_urls"] = [{"url": "179.165.1.3:8005", "role": "decode"}]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ScenarioValidationError, "at least one 'prefill' or 'both'"):
+                load_scenario(source)
+
+    def test_pd_disaggregation_excludes_decode_from_prefix_cache_and_computes_spec_decode(self):
+        p1_b = "\n".join([
+            'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 100',
+            'vllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 20',
+            'vllm:external_prefix_cache_queries_total{engine="0",model_name="qwen"} 50',
+            'vllm:external_prefix_cache_hits_total{engine="0",model_name="qwen"} 0',
+        ])
+        p1_a = "\n".join([
+            'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 300',
+            'vllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 120',
+            'vllm:external_prefix_cache_queries_total{engine="0",model_name="qwen"} 150',
+            'vllm:external_prefix_cache_hits_total{engine="0",model_name="qwen"} 10',
+        ])
+        p2_b = "\n".join([
+            'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 50',
+            'vllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 10',
+            'vllm:external_prefix_cache_queries_total{engine="0",model_name="qwen"} 20',
+            'vllm:external_prefix_cache_hits_total{engine="0",model_name="qwen"} 0',
+            # Irrelevant spec counters on prefill pod must be ignored for role='prefill'.
+            'vllm:spec_decode_num_drafts_total{engine="0",model_name="qwen"} 999',
+            'vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen"} 999',
+            'vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen"} 999',
+        ])
+        p2_a = "\n".join([
+            'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 250',
+            'vllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 110',
+            'vllm:external_prefix_cache_queries_total{engine="0",model_name="qwen"} 120',
+            'vllm:external_prefix_cache_hits_total{engine="0",model_name="qwen"} 10',
+            'vllm:spec_decode_num_drafts_total{engine="0",model_name="qwen"} 1999',
+            'vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen"} 1999',
+            'vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen"} 1999',
+        ])
+        # Decode pod carries misleading 99.8% external_hits (P->D transfer) + real spec decode counters.
+        d1_b = "\n".join([
+            'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 1000',
+            'vllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 900',
+            'vllm:external_prefix_cache_queries_total{engine="0",model_name="qwen"} 1000',
+            'vllm:external_prefix_cache_hits_total{engine="0",model_name="qwen"} 998',
+            'vllm:spec_decode_num_drafts_total{engine="0",model_name="qwen"} 10',
+            'vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen"} 50',
+            'vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen"} 30',
+        ])
+        d1_a = "\n".join([
+            'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 5096',
+            'vllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 2820',
+            'vllm:external_prefix_cache_queries_total{engine="0",model_name="qwen"} 3176',
+            'vllm:external_prefix_cache_hits_total{engine="0",model_name="qwen"} 3170',
+            'vllm:spec_decode_num_drafts_total{engine="0",model_name="qwen"} 260',
+            'vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen"} 1050',
+            'vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen"} 780',
+        ])
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = write_case(Path(folder))
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["service"]["model"] = "qwen"
+            raw["service"]["dp_size"] = 1
+            raw["service"]["metrics_urls"] = [
+                {"url": "p1:8005", "role": "prefill"},
+                {"url": "p2:8005", "role": "prefill"},
+                {"url": "d1:8005", "role": "decode"},
+            ]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            client = VLLMClient(load_scenario(source))
+
+            phase = {"step": "before"}
+
+            def fake_req(url):
+                if phase["step"] == "before":
+                    return {"p1": p1_b, "p2": p2_b, "d1": d1_b}[url.split("//")[1].split(":")[0]].encode("utf-8")
+                return {"p1": p1_a, "p2": p2_a, "d1": d1_a}[url.split("//")[1].split(":")[0]].encode("utf-8")
+
+            with patch.object(client, "_request", side_effect=fake_req):
+                before = client.snapshot()
+                phase["step"] = "after"
+                after = client.snapshot()
+
+        actual = diff_metrics(before, after)
+        actual_dict = metrics_to_dict(actual)
+        # Decode pod must be completely excluded from Prefix Cache metrics.
+        self.assertEqual(sorted(actual_dict["by_pod"]), ["http://p1:8005/metrics", "http://p2:8005/metrics"])
+        self.assertEqual(actual.global_queries, 400)
+        self.assertEqual(actual.global_hits, 200)
+        self.assertAlmostEqual(actual.global_hit_rate, 0.5)
+        self.assertEqual(actual.global_external_queries, 200)
+        self.assertEqual(actual.global_external_hits, 20)
+        self.assertAlmostEqual(actual.global_external_hit_rate, 0.1)
+
+        # Spec decode computed exclusively from Decode pod (2P1D -> status='ok', no false missing_ranks).
+        spec = diff_spec_decode(before, after)
+        spec_dict = spec_decode_to_dict(spec)
+        self.assertEqual(spec.status, "ok")
+        self.assertEqual(spec.missing_ranks, ())
+        self.assertEqual(sorted(spec_dict["by_pod"]), ["http://d1:8005/metrics"])
+        self.assertEqual(spec.global_draft_tokens, 1000)
+        self.assertEqual(spec.global_accepted_tokens, 750)
+        self.assertAlmostEqual(spec.global_draft_acceptance_rate, 0.75)
+        self.assertAlmostEqual(spec.global_mean_acceptance_length, 4.0)
+
+        # Snapshot dict preserves spec_decode.by_pod.
+        snap_dict = snapshot_to_dict(before, include_raw=False)
+        self.assertEqual(sorted(snap_dict["spec_decode"]["by_pod"]), ["http://d1:8005/metrics"])
+
+        # CLI renders Prefix Cache Pod table (P only) < Decode Pod Spec table (D only) < Overall Summary.
+        actual_dict["spec_decode"] = spec_dict
+        analysis = {
+            "run_id": "pd-spec-run",
+            "status": "complete",
+            "requested_target_hit_rate": 0.6,
+            "theoretical_hit_rate": 0.6,
+            "theory_actual_absolute_difference_pp": 10.0,
+            "target_absolute_difference_pp": 0.0,
+            "analysis": "/tmp/analysis.json",
+            "actual": actual_dict,
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = write_case(root)
+            ts = "20261225_180000"
+            RepeatRunCliTest()._write_prepared_manifest(source, ts, mode="text")
+            buf = io.StringIO()
+            with (
+                patch("ais_bench_prefix_cache.cli.run_scenario", return_value=analysis),
+                redirect_stdout(buf),
+            ):
+                rc = main(["run", "--scenario", str(source)])
+            self.assertEqual(rc, 0)
+            output = buf.getvalue()
+            p_idx = output.index("http://p1:8005/metrics")
+            d_hdr_idx = output.index("Decode Pod")
+            d_idx = output.index("http://d1:8005/metrics")
+            overall_idx = output.index("Overall Actual Hit Rate")
+            spec_overall_idx = output.index("Overall Spec Acceptance Rate")
+            self.assertLess(p_idx, d_hdr_idx)
+            self.assertLess(d_hdr_idx, d_idx)
+            self.assertLess(d_idx, overall_idx)
+            self.assertLess(overall_idx, spec_overall_idx)
+            self.assertIn("75.00%", output)
+            self.assertIn("4.00", output)
+            # Ensure D URL never appears before the Decode Pod table.
+            self.assertNotIn("http://d1:8005/metrics", output[:d_hdr_idx])
+
+    def test_pd_decode_without_spec_decode_hides_cli_table_and_handles_failed_decode_pod(self):
+        p1_b = 'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 100\nvllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 50\n'
+        p1_a = 'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 200\nvllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 100\n'
+        # D pod without any spec_decode counters (only prefix cache counters which must be ignored).
+        d_no_spec = 'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 9999\nvllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 9999\n'
+
+        before = merge_pod_snapshots(
+            {"http://p1:8005/metrics": parse_pod_metrics(p1_b, model_name="qwen")},
+            decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d_no_spec, model_name="qwen")},
+            pod_roles={"http://p1:8005/metrics": "prefill", "http://d1:8005/metrics": "decode"},
+        )
+        after = merge_pod_snapshots(
+            {"http://p1:8005/metrics": parse_pod_metrics(p1_a, model_name="qwen")},
+            decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d_no_spec, model_name="qwen")},
+            pod_roles={"http://p1:8005/metrics": "prefill", "http://d1:8005/metrics": "decode"},
+        )
+        actual = diff_metrics(before, after)
+        self.assertEqual(actual.global_queries, 100)
+        self.assertEqual(actual.global_hits, 50)
+        spec = diff_spec_decode(before, after)
+        self.assertEqual(spec.status, "unavailable")
+
+        actual_dict = metrics_to_dict(actual)
+        actual_dict["spec_decode"] = spec_decode_to_dict(spec)
+        analysis = {
+            "run_id": "pd-no-spec-run",
+            "status": "complete",
+            "requested_target_hit_rate": 0.5,
+            "theoretical_hit_rate": 0.5,
+            "theory_actual_absolute_difference_pp": 0.0,
+            "target_absolute_difference_pp": 0.0,
+            "analysis": "/tmp/analysis.json",
+            "actual": actual_dict,
+        }
+        self.assertIsNone(_format_spec_decode_pod_table(analysis))
+        self.assertIsNone(_format_skipped_decode_pods_warning(analysis))
+        summary = _format_run_summary_table(analysis)
+        self.assertNotIn("Overall Spec Acceptance Rate", summary)
+
+        # Partial D failure: D1 healthy with spec decode, D2 unreachable -> recorded in skipped_pods.
+        d1_spec_b = 'vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen"} 10\nvllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen"} 5\n'
+        d1_spec_a = 'vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen"} 110\nvllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen"} 65\n'
+        b_fail = merge_pod_snapshots(
+            {"http://p1:8005/metrics": parse_pod_metrics(p1_b, model_name="qwen")},
+            decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d1_spec_b, model_name="qwen")},
+            failed_decode_pods=["http://d2:8005/metrics"],
+            pod_roles={"http://p1:8005/metrics": "prefill", "http://d1:8005/metrics": "decode", "http://d2:8005/metrics": "decode"},
+        )
+        a_fail = merge_pod_snapshots(
+            {"http://p1:8005/metrics": parse_pod_metrics(p1_a, model_name="qwen")},
+            decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d1_spec_a, model_name="qwen")},
+            failed_decode_pods=["http://d2:8005/metrics"],
+            pod_roles={"http://p1:8005/metrics": "prefill", "http://d1:8005/metrics": "decode", "http://d2:8005/metrics": "decode"},
+        )
+        spec_fail = diff_spec_decode(b_fail, a_fail)
+        self.assertEqual(spec_fail.skipped_pods, ("http://d2:8005/metrics",))
+        self.assertAlmostEqual(spec_fail.global_draft_acceptance_rate, 0.6)
+        warn = _format_skipped_decode_pods_warning({"actual": {"spec_decode": spec_decode_to_dict(spec_fail)}})
+        self.assertEqual(warn, "[WARNING] Skipped decode pods (1): http://d2:8005/metrics")
+
+    def test_bypass_proxy_config_and_targeted_no_proxy_for_subprocesses(self):
+        from ais_bench_prefix_cache.pipeline import prepare_scenario
+        from ais_bench_prefix_cache.runtime import run_scenario
+        from tests.test_pipeline import FakeTokenizer
+
+        # 1. Helper merges IPv4 (including non-RFC1918), IPv6, and hostnames without touching HTTP_PROXY.
+        env = {"HTTP_PROXY": "http://127.0.0.1:8888", "NO_PROXY": "localhost,127.0.0.1"}
+        _append_no_proxy_hosts(
+            env,
+            [
+                "http://179.165.1.2:8000/v1/completions",
+                "http://179.165.1.2:8005/metrics",
+                "http://[fd00::13]:8005/metrics",
+                "http://LOCALHOST:9000/metrics",
+            ],
+        )
+        self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:8888")
+        self.assertEqual(env["NO_PROXY"], "localhost,127.0.0.1,179.165.1.2,fd00::13")
+        self.assertEqual(env["no_proxy"], "localhost,127.0.0.1,179.165.1.2,fd00::13")
+
+        # 2. Scenario default and validation.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = write_case(root)
+            self.assertIs(load_scenario(source).section("service")["bypass_proxy"], True)
+
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["service"]["bypass_proxy"] = "true"
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ScenarioValidationError, "bypass_proxy"):
+                load_scenario(source)
+
+        # 3. VLLMClient honors bypass_proxy=False vs True against unreachable proxy.
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'vllm:prefix_cache_queries{engine="0"} 10\nvllm:prefix_cache_hits{engine="0"} 5\n'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                source = write_case(Path(folder))
+                raw = json.loads(source.read_text(encoding="utf-8"))
+                raw["service"]["metrics_url"] = f"http://127.0.0.1:{port}/metrics"
+                raw["service"]["dp_size"] = 1
+                raw["service"]["bypass_proxy"] = False
+                source.write_text(json.dumps(raw), encoding="utf-8")
+                client_proxy = VLLMClient(load_scenario(source))
+                with patch.dict(
+                    os.environ,
+                    {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": ""},
+                ):
+                    with self.assertRaises(RuntimeCapabilityError):
+                        client_proxy.snapshot()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 4. Text run_scenario subprocess env: bypass_proxy=True adds target hosts to NO_PROXY; False leaves untouched.
+        for bypass_flag in (True, False):
+            with self.subTest(bypass_proxy=bypass_flag), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                source = write_case(root)
+                cfg_path = root / "perf.py"
+                cfg_path.write_text("# stub\n", encoding="utf-8")
+                raw = json.loads(source.read_text(encoding="utf-8"))
+                raw["service"]["inference_url"] = "http://179.165.1.2:8000/v1/completions"
+                raw["service"]["metrics_url"] = "http://179.165.1.2:8005/metrics"
+                raw["service"]["metrics_urls"] = [
+                    {"url": "179.165.1.2:8005", "role": "prefill"},
+                    {"url": "179.165.1.3:8005", "role": "decode"},
+                ]
+                raw["service"]["model"] = "m"
+                raw["service"]["dp_size"] = 1
+                raw["service"]["assume_empty_cache"] = True
+                raw["service"]["reset_url"] = None
+                raw["service"]["bypass_proxy"] = bypass_flag
+                raw["prefix_cache"]["mode"] = "cold"
+                raw.setdefault("aisbench", {})["config"] = str(cfg_path)
+                source.write_text(json.dumps(raw), encoding="utf-8")
+                prepare_scenario(
+                    source,
+                    tokenizer_loader=lambda _: FakeTokenizer(),
+                    execution_timestamp="20261225_180100",
+                )
+                snap_b = parse_metrics('vllm:prefix_cache_queries{engine="0",model_name="m"} 10\nvllm:prefix_cache_hits{engine="0",model_name="m"} 5\n', 1, model_name="m")
+                snap_a = parse_metrics('vllm:prefix_cache_queries{engine="0",model_name="m"} 20\nvllm:prefix_cache_hits{engine="0",model_name="m"} 15\n', 1, model_name="m")
+                captured_envs: list[dict[str, str]] = []
+
+                def fake_poll(command, env, client, interval):
+                    captured_envs.append(dict(env))
+                    return 0, []
+
+                with (
+                    patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "NO_PROXY": "existing.local", "no_proxy": "existing.local"}),
+                    patch.object(VLLMClient, "precheck", return_value={"ok": True, "ranks": [0]}),
+                    patch.object(VLLMClient, "snapshot", side_effect=[snap_b, snap_a]),
+                    patch("ais_bench_prefix_cache.runtime.render_aisbench_config", return_value=cfg_path),
+                    patch("ais_bench_prefix_cache.runtime.run_aisbench_with_polling", side_effect=fake_poll),
+                ):
+                    run_scenario(source, execution_timestamp="20261225_180100")
+
+                self.assertEqual(len(captured_envs), 1)
+                self.assertEqual(captured_envs[0]["HTTP_PROXY"], "http://127.0.0.1:8888")
+                if bypass_flag:
+                    self.assertIn("179.165.1.2", captured_envs[0]["NO_PROXY"])
+                    self.assertIn("179.165.1.3", captured_envs[0]["NO_PROXY"])
+                    self.assertIn("existing.local", captured_envs[0]["no_proxy"])
+                else:
+                    self.assertEqual(captured_envs[0]["NO_PROXY"], "existing.local")
+
+        # 5. Multimodal run_multimodal_benchmark subprocess env honors bypass_proxy.
+        for bypass_flag in (True, False):
+            with self.subTest(mm_bypass_proxy=bypass_flag), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                manifest_path = root / "manifest.json"
+                manifest_path.write_text(json.dumps({
+                    "run_id": "mm-run",
+                    "datasets": {
+                        "single_1080p": {
+                            "path": str(root / "mm.jsonl"),
+                            "image": {"ref": "img-ref", "data_url": "data:image/png;base64,AA=="},
+                        }
+                    },
+                }), encoding="utf-8")
+                captured_mm_envs: list[dict[str, str]] = []
+
+                class _FakeCompleted:
+                    returncode = 0
+
+                def fake_subproc_run(command, env=None, check=False):
+                    captured_mm_envs.append(dict(env or {}))
+                    return _FakeCompleted()
+
+                with (
+                    patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "NO_PROXY": "", "no_proxy": ""}),
+                    patch("ais_bench_prefix_cache.multimodal.validate_multimodal_manifest", return_value={"output_tokens": 16}),
+                    patch("ais_bench_prefix_cache.multimodal.subprocess.run", side_effect=fake_subproc_run),
+                    patch("ais_bench_prefix_cache.multimodal.report_performance", return_value={"metrics": {}}),
+                ):
+                    run_multimodal_benchmark(
+                        manifest_path=manifest_path,
+                        scenarios=["single_1080p"],
+                        inference_url="http://179.165.1.2:8000/v1/chat/completions",
+                        model="vlm",
+                        tokenizer_path="tok",
+                        work_dir=root / "work",
+                        batch_size=1,
+                        metrics_url="http://179.165.1.2:8005/metrics",
+                        bypass_proxy=bypass_flag,
+                    )
+
+                self.assertEqual(len(captured_mm_envs), 1)
+                self.assertEqual(captured_mm_envs[0]["HTTP_PROXY"], "http://127.0.0.1:8888")
+                if bypass_flag:
+                    self.assertIn("179.165.1.2", captured_mm_envs[0]["NO_PROXY"])
+                    self.assertIn("179.165.1.2", captured_mm_envs[0]["no_proxy"])
+                else:
+                    self.assertEqual(captured_mm_envs[0]["NO_PROXY"], "")
+
+    def test_probe_cache_salt_1p1d_falls_back_to_metrics_delta_when_decode_reports_zero(self):
+        # Single metrics_url (pointing to P) and role-tagged metrics_urls ([P, D]).
+        for use_metrics_urls in (False, True):
+            for silently_ignored in (False, True):
+                with self.subTest(use_metrics_urls=use_metrics_urls, silently_ignored=silently_ignored):
+                    with tempfile.TemporaryDirectory() as folder:
+                        source = write_case(Path(folder))
+                        raw = json.loads(source.read_text(encoding="utf-8"))
+                        raw["service"]["dp_size"] = 1
+                        raw["service"]["model"] = "qwen"
+                        if use_metrics_urls:
+                            raw["service"]["metrics_urls"] = [
+                                {"url": "p1:8005", "role": "prefill"},
+                                {"url": "d1:8005", "role": "decode"},
+                            ]
+                        source.write_text(json.dumps(raw), encoding="utf-8")
+                        client = VLLMClient(load_scenario(source))
+
+                        sent_salts: list[str | None] = []
+                        p_hits_after_diff = 1280 if silently_ignored else 0
+                        p_snaps = [
+                            (1280, 0),
+                            (2560, 1280),
+                            (3840, 1280 + p_hits_after_diff),
+                        ]
+                        snap_idx = {"i": 0}
+
+                        def fake_send(prompt, max_tokens, dp_rank=None, *, cache_salt=None):
+                            sent_salts.append(cache_salt)
+                            # Decode node behind proxy always reports cached_tokens=0.
+                            return {"usage": {"prompt_tokens_details": {"cached_tokens": 0}}}
+
+                        def fake_snapshot():
+                            q, h = p_snaps[snap_idx["i"]]
+                            snap_idx["i"] += 1
+                            p_text = (
+                                f'vllm:prefix_cache_queries_total{{engine="0",model_name="qwen"}} {q}\n'
+                                f'vllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {h}\n'
+                            )
+                            if use_metrics_urls:
+                                d_text = (
+                                    f'vllm:prefix_cache_queries_total{{engine="0",model_name="qwen"}} {q * 10}\n'
+                                    f'vllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {q * 9}\n'
+                                )
+                                return merge_pod_snapshots(
+                                    {"http://p1:8005/metrics": parse_pod_metrics(p_text, model_name="qwen")},
+                                    decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d_text, model_name="qwen")},
+                                    pod_roles={"http://p1:8005/metrics": "prefill", "http://d1:8005/metrics": "decode"},
+                                )
+                            return parse_metrics(p_text, 1, model_name="qwen")
+
+                        with (
+                            patch.object(client, "send_completion", side_effect=fake_send),
+                            patch.object(client, "snapshot", side_effect=fake_snapshot),
+                        ):
+                            verdict = client.probe_cache_salt(640, "pd1")
+
+                        self.assertEqual(len(sent_salts), 3)
+                        self.assertEqual(sent_salts[0], sent_salts[1])
+                        self.assertNotEqual(sent_salts[1], sent_salts[2])
+                        self.assertEqual(verdict["method"], "metrics_delta")
+                        self.assertEqual(verdict["same_salt_hits"], 1280)
+                        if silently_ignored:
+                            self.assertFalse(verdict["supported"])
+                            self.assertEqual(verdict["reason"], "silently_ignored")
+                            self.assertEqual(verdict["diff_salt_hits"], 1280)
+                        else:
+                            self.assertTrue(verdict["supported"])
+                            self.assertEqual(verdict["reason"], "verified")
+                            self.assertEqual(verdict["diff_salt_hits"], 0)
+
+    def test_probe_cache_salt_2p1d_round_robin_prewarms_all_prefill_pods(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = write_case(Path(folder))
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["service"]["dp_size"] = 1
+            raw["service"]["model"] = "qwen"
+            raw["service"]["metrics_urls"] = [
+                {"url": "p1:8005", "role": "prefill"},
+                {"url": "p2:8005", "role": "prefill"},
+                {"url": "d1:8005", "role": "decode"},
+            ]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            client = VLLMClient(load_scenario(source))
+
+            sent_salts: list[str | None] = []
+            # resp2 hits P2 (index 1, NOT index 0); D has misleading prefix hits on every snapshot.
+            pod_states = [
+                ((1280, 0), (1280, 0), (1000, 900)),
+                ((1280, 0), (2560, 1280), (5000, 4900)),
+                ((2560, 0), (2560, 1280), (9000, 8900)),
+            ]
+            snap_idx = {"i": 0}
+
+            def fake_send(prompt, max_tokens, dp_rank=None, *, cache_salt=None):
+                sent_salts.append(cache_salt)
+                return {"usage": {"prompt_tokens_details": {"cached_tokens": 0}}}
+
+            def fake_snapshot():
+                (p1q, p1h), (p2q, p2h), (dq, dh) = pod_states[snap_idx["i"]]
+                snap_idx["i"] += 1
+                p1_text = f'vllm:prefix_cache_queries_total{{engine="0",model_name="qwen"}} {p1q}\nvllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {p1h}\n'
+                p2_text = f'vllm:prefix_cache_queries_total{{engine="0",model_name="qwen"}} {p2q}\nvllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {p2h}\n'
+                d_text = f'vllm:prefix_cache_queries_total{{engine="0",model_name="qwen"}} {dq}\nvllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {dh}\n'
+                return merge_pod_snapshots(
+                    {
+                        "http://p1:8005/metrics": parse_pod_metrics(p1_text, model_name="qwen"),
+                        "http://p2:8005/metrics": parse_pod_metrics(p2_text, model_name="qwen"),
+                    },
+                    decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d_text, model_name="qwen")},
+                    pod_roles={
+                        "http://p1:8005/metrics": "prefill",
+                        "http://p2:8005/metrics": "prefill",
+                        "http://d1:8005/metrics": "decode",
+                    },
+                )
+
+            with (
+                patch.object(client, "send_completion", side_effect=fake_send),
+                patch.object(client, "snapshot", side_effect=fake_snapshot),
+            ):
+                verdict = client.probe_cache_salt(640, "2p1d")
+
+            # prewarm_count=2 => [salt_a, salt_a, salt_a, salt_b].
+            self.assertEqual(len(sent_salts), 4)
+            self.assertEqual(sent_salts[0], sent_salts[1])
+            self.assertEqual(sent_salts[1], sent_salts[2])
+            self.assertNotEqual(sent_salts[2], sent_salts[3])
+            self.assertEqual(verdict, {
+                "supported": True,
+                "reason": "verified",
+                "method": "metrics_delta",
+                "same_salt_hits": 1280,
+                "diff_salt_hits": 0,
+            })
+
+    def test_probe_cache_salt_single_node_multi_dp_avoids_cross_dp_contamination(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = write_case(Path(folder))
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["service"]["dp_size"] = 2
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            client = VLLMClient(load_scenario(source))
+
+            # Case 1: response_usage reports cached_2=32, cached_3=0 -> stays on response_usage.
+            sent_ranks: list[int | None] = []
+            responses = iter([
+                {"usage": {"prompt_tokens_details": {"cached_tokens": 0}}},
+                {"usage": {"prompt_tokens_details": {"cached_tokens": 32}}},
+                {"usage": {"prompt_tokens_details": {"cached_tokens": 0}}},
+            ])
+
+            def fake_send_ok(prompt, max_tokens, dp_rank=None, *, cache_salt=None):
+                sent_ranks.append(dp_rank)
+                return next(responses)
+
+            with (
+                patch.object(client, "send_completion", side_effect=fake_send_ok),
+                patch.object(client, "snapshot", return_value=MetricSnapshot({0: RankMetrics(0, 0), 1: RankMetrics(0, 0)}, {"queries": "q", "hits": "h"})),
+            ):
+                verdict_ok = client.probe_cache_salt(16, "dp_ok")
+            self.assertEqual(sent_ranks, [0, 0, 0])
+            self.assertEqual(verdict_ok["supported"], True)
+            self.assertEqual(verdict_ok["method"], "response_usage")
+
+            # Case 2: cached_2=0 and DP1 has background hits (+500) while DP0 has 0 -> locked to by_rank[0].
+            snaps_dp1_noise = iter([
+                MetricSnapshot({0: RankMetrics(100, 0), 1: RankMetrics(100, 0)}, {"queries": "q", "hits": "h"}),
+                MetricSnapshot({0: RankMetrics(200, 0), 1: RankMetrics(700, 500)}, {"queries": "q", "hits": "h"}),
+                MetricSnapshot({0: RankMetrics(300, 0), 1: RankMetrics(900, 600)}, {"queries": "q", "hits": "h"}),
+            ])
+            with (
+                patch.object(client, "send_completion", return_value={"usage": {"prompt_tokens_details": {"cached_tokens": 0}}}),
+                patch.object(client, "snapshot", side_effect=lambda: next(snaps_dp1_noise)),
+            ):
+                verdict_noise = client.probe_cache_salt(16, "dp_noise")
+            self.assertEqual(verdict_noise, {
+                "supported": False,
+                "reason": "same_salt_no_hit",
+                "method": "response_usage",
+                "same_salt_hits": 0,
+                "diff_salt_hits": 0,
+            })
+
+    def test_all_decode_pods_failed_and_non_prometheus_html_response(self):
+        with self.assertRaisesRegex(RuntimeCapabilityError, "no valid Prometheus metrics"):
+            parse_decode_pod_metrics("<html><body>bad endpoint</body></html>", model_name="qwen")
+
+        p1_text = (
+            'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 100\n'
+            'vllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 50\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            source = write_case(Path(folder))
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["service"]["dp_size"] = 1
+            raw["service"]["model"] = "qwen"
+            raw["service"]["metrics_urls"] = [
+                {"url": "p1:8005", "role": "prefill"},
+                {"url": "d1:8005", "role": "decode"},
+            ]
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            client = VLLMClient(load_scenario(source))
+
+            def fake_req(url):
+                if "p1:" in url:
+                    return p1_text.encode("utf-8")
+                return b"<html>200 OK but not prometheus</html>"
+
+            with (
+                patch.object(client, "_send_text_request", return_value={}),
+                patch.object(client, "_request", side_effect=fake_req),
+            ):
+                precheck = client.precheck()
+                snap_b = client.snapshot()
+                snap_a = client.snapshot()
+
+        self.assertFalse(precheck["spec_decode_available"])
+        self.assertEqual(precheck["failed_decode_pods"], ["http://d1:8005/metrics"])
+        snap_dict = snapshot_to_dict(snap_b, include_raw=False)
+        self.assertFalse(snap_dict["spec_decode"]["available"])
+        self.assertEqual(snap_dict["spec_decode"]["failed_pods"], ["http://d1:8005/metrics"])
+        spec = diff_spec_decode(snap_b, snap_a)
+        self.assertEqual(spec.status, "unavailable")
+        self.assertEqual(spec.skipped_pods, ("http://d1:8005/metrics",))
+
+    def test_cli_hides_no_activity_spec_table_and_dedups_skipped_decode_warning(self):
+        p1_b = 'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 100\nvllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 50\n'
+        p1_a = 'vllm:prefix_cache_queries_total{engine="0",model_name="qwen"} 200\nvllm:prefix_cache_hits_total{engine="0",model_name="qwen"} 100\n'
+        d_zero = (
+            'vllm:spec_decode_num_drafts_total{engine="0",model_name="qwen"} 0\n'
+            'vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen"} 0\n'
+            'vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen"} 0\n'
+        )
+        before = merge_pod_snapshots(
+            {"http://p1:8005/metrics": parse_pod_metrics(p1_b, model_name="qwen")},
+            decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d_zero, model_name="qwen")},
+            pod_roles={"http://p1:8005/metrics": "prefill", "http://d1:8005/metrics": "decode"},
+        )
+        after = merge_pod_snapshots(
+            {"http://p1:8005/metrics": parse_pod_metrics(p1_a, model_name="qwen")},
+            decode_pod_snapshots={"http://d1:8005/metrics": parse_decode_pod_metrics(d_zero, model_name="qwen")},
+            pod_roles={"http://p1:8005/metrics": "prefill", "http://d1:8005/metrics": "decode"},
+        )
+        spec_zero = diff_spec_decode(before, after)
+        self.assertEqual(spec_zero.status, "no_activity")
+        self.assertIsNone(_format_spec_decode_pod_table({"actual": {"spec_decode": spec_decode_to_dict(spec_zero)}}))
+
+        # Deduplicate co-located ('both') pod already shown in actual.skipped_pods.
+        self.assertIsNone(
+            _format_skipped_decode_pods_warning({
+                "actual": {
+                    "skipped_pods": ["http://node2:8005/metrics"],
+                    "spec_decode": {"skipped_pods": ["http://node2:8005/metrics"]},
+                }
+            })
+        )
+        self.assertEqual(
+            _format_skipped_decode_pods_warning({
+                "actual": {
+                    "skipped_pods": ["http://node2:8005/metrics"],
+                    "spec_decode": {"skipped_pods": ["http://node2:8005/metrics", "http://d2:8005/metrics"]},
+                }
+            }),
+            "[WARNING] Skipped decode pods (1): http://d2:8005/metrics",
+        )
+
+    def test_multimodal_forwards_metrics_urls_and_block_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps({
+                "run_id": "mm-pd-run",
+                "datasets": {
+                    "single_1080p": {
+                        "path": str(root / "mm.jsonl"),
+                        "image": {"ref": "img-ref", "data_url": "data:image/png;base64,AA=="},
+                    }
+                },
+            }), encoding="utf-8")
+            metrics_urls = [
+                {"url": "http://p1:8005/metrics", "role": "prefill"},
+                {"url": "http://p2:8005/metrics", "role": "prefill"},
+                {"url": "http://d1:8005/metrics", "role": "decode"},
+            ]
+            captured_mm_envs: list[dict[str, str]] = []
+            captured_probe_args: list[tuple[int, list[Any]]] = []
+
+            class _FakeCompleted:
+                returncode = 0
+
+            def fake_probe(self, block_size, round_id, *, chat=False):
+                captured_probe_args.append((block_size, list(self.config.get("metrics_urls") or ())))
+                return {"supported": True, "reason": "verified", "method": "metrics_delta"}
+
+            def fake_subproc_run(command, env=None, check=False):
+                captured_mm_envs.append(dict(env or {}))
+                return _FakeCompleted()
+
+            with (
+                patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "NO_PROXY": "", "no_proxy": ""}),
+                patch("ais_bench_prefix_cache.multimodal.validate_multimodal_manifest", return_value={"output_tokens": 16}),
+                patch.object(VLLMClient, "probe_cache_salt", autospec=True, side_effect=fake_probe),
+                patch("ais_bench_prefix_cache.multimodal.subprocess.run", side_effect=fake_subproc_run),
+                patch("ais_bench_prefix_cache.multimodal.report_performance", return_value={"metrics": {}}),
+            ):
+                run_multimodal_benchmark(
+                    manifest_path=manifest_path,
+                    scenarios=["single_1080p"],
+                    inference_url="http://proxy:8000/v1/chat/completions",
+                    model="vlm",
+                    tokenizer_path="tok",
+                    work_dir=root / "work",
+                    batch_size=1,
+                    cache_isolation="auto",
+                    metrics_url="http://p1:8005/metrics",
+                    metrics_urls=metrics_urls,
+                    block_size=640,
+                    bypass_proxy=True,
+                )
+
+            self.assertEqual(captured_probe_args, [(640, metrics_urls)])
+            self.assertEqual(len(captured_mm_envs), 1)
+            for host in ("proxy", "p1", "p2", "d1"):
+                self.assertIn(host, captured_mm_envs[0]["NO_PROXY"])
+                self.assertIn(host, captured_mm_envs[0]["no_proxy"])
+
+            # Verify CLI run in mm mode forwards metrics_urls and tokenizer.block_size.
+            scenario_path = write_case(root)
+            raw = json.loads(scenario_path.read_text(encoding="utf-8"))
+            raw["tokenizer"]["block_size"] = 640
+            raw["service"]["cache_isolation"] = "auto"
+            raw["service"]["metrics_urls"] = metrics_urls
+            scenario_path.write_text(json.dumps(raw), encoding="utf-8")
+            RepeatRunCliTest()._write_prepared_manifest(
+                scenario_path, "20261225_181500", mode="mm", datasets={"single_1080p": {}},
+            )
+            stdout = io.StringIO()
+            with (
+                patch("ais_bench_prefix_cache.cli._install_logger"),
+                patch("ais_bench_prefix_cache.cli.run_multimodal_benchmark", return_value=[{"scenario": "single_1080p"}]) as mm_mock,
+                redirect_stdout(stdout),
+            ):
+                rc = main(["run", "--scenario", str(scenario_path)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mm_mock.call_args.kwargs["metrics_urls"], metrics_urls)
+            self.assertEqual(mm_mock.call_args.kwargs["block_size"], 640)
 
 
 if __name__ == "__main__":

@@ -432,12 +432,13 @@ See the [complete Scenario field reference](https://github.com/AISBench/benchmar
 | `service` | Online inference service and metric collection. |
 | `service.inference_url` | vLLM inference endpoint, e.g. `"http://127.0.0.1:8000/v1/completions"`; `--mode text` uses Completions for `api_type="completions"` (default) and Chat Completions for `api_type="chat"`; `--mode mm` must use Chat Completions (e.g. `http://127.0.0.1:8000/v1/chat/completions`). |
 | `service.metrics_url` | Single-endpoint Prometheus metrics URL, e.g. `"http://127.0.0.1:8000/metrics"`. |
-| `service.metrics_urls` | List of Prometheus `/metrics` endpoints for concurrent multi-node / PD-disaggregated scraping, defaults to `[]`. Accepts full URLs or `ip:port`, `[ipv6]:port`, and `ipv6:port` shorthands (normalized to `http://.../metrics`). When non-empty, it takes precedence over `metrics_url`, aggregates healthy pods by token count, and records per-pod details in `actual.by_pod`. |
+| `service.metrics_urls` | List of Prometheus `/metrics` endpoints for concurrent multi-node / PD-disaggregated scraping, defaults to `[]`. Accepts strings (full URL or `ip:port`, `[ipv6]:port`, `ipv6:port`, default role `"both"` for co-located PD) or objects `{"url": "...", "role": "prefill" \| "decode" \| "both"}`. When non-empty, it takes precedence over `metrics_url`: `"prefill"`/`"both"` feed Prefix Cache metrics and display, while `"decode"` feeds only speculative decoding (`vllm:spec_decode_*`) metrics and display (hidden in CLI when unavailable). |
 | `service.reset_url` | Prefix Cache reset endpoint, e.g. `"http://127.0.0.1:8000/reset_prefix_cache"`; execution continues only with `assume_empty_cache=true` when it is missing or fails. |
 | `service.model` | Service model name sent in the request body, e.g. `"model-name"`. Also used for exact `model_name` filtering when `/metrics` carries `model_name` labels. |
 | `service.dp_size` | Number of routable DP ranks behind one endpoint, defaults to `2`; used offline for cold routing / warmup planning and online for per-DP probing and metric validation. See [Multi-Node / PD Disaggregation and DP Configuration](#multi-node--pd-disaggregation-and-dp-configuration) below. |
 | `service.assume_empty_cache` | Assume an empty cache when reset is unavailable, defaults to `false`; enabling it records `ASSUME_EMPTY_CACHE`. |
 | `service.cache_isolation` | Cross-round cache isolation policy, defaults to `"reset"`; options are `"reset"` (call `reset_url`), `"auto"` (probe `cache_salt` and fall back to `block0_reroll`), `"cache_salt"` (require `cache_salt`), `"block0_reroll"` (reroll Block 0 per round), and `"none"` (disable isolation with a warning). |
+| `service.bypass_proxy` | Whether to bypass `HTTP_PROXY` / `HTTPS_PROXY` for target service hosts, defaults to `true`. When enabled, `VLLMClient` bypasses proxies directly and target hosts are appended to the AISBench subprocess `NO_PROXY` / `no_proxy` (preserving existing proxies for unrelated outbound traffic); set `false` when an HTTP proxy is required to reach the target service. |
 | `service.engine_label_map` | Explicit mapping from the Prometheus `engine` label to DP ranks, defaults to `{}`; when unset, the trailing digits of the label are parsed. |
 | `service.timeout_seconds` | Timeout in seconds for probes, warmup, and metrics requests, defaults to `30`. |
 | `service.api_key` | Bearer token for the inference API, defaults to `""`; never persisted in plaintext. |
@@ -479,7 +480,7 @@ Choose `service.dp_size` and `service.metrics_urls` according to whether the fro
 2. **PD disaggregation / load-balanced proxy without DP-header routing** (the proxy schedules requests across Prefill pods):
    - `service.inference_url`: unified proxy URL;
    - `service.dp_size`: **set to `1`** so precheck, warmup, and cold mode do not emit unsupported `X-data-parallel-rank` headers;
-   - `service.metrics_urls`: all Prefill (or P+D) pod `/metrics` endpoints. `parse_pod_metrics()` parses all `engine` labels exposed by each pod without enforcing `0..dp_size-1`;
+   - `service.metrics_urls`: tag P/D roles with objects (`"role": "prefill"` for Prefix Cache only, `"role": "decode"` for speculative decoding `vllm:spec_decode_*` only); co-located PD uses plain strings (default `"both"`). At least one `"prefill"` or `"both"` endpoint is required;
    - `service.cache_isolation`: `"auto"` is recommended (probes `cache_salt` and falls back to `block0_reroll`), or reset externally and set `assume_empty_cache: true`, since a single `reset_url` may not flush every Prefill pod.
 
 Example `service` block for PD disaggregation / multi-node scraping:
@@ -487,23 +488,23 @@ Example `service` block for PD disaggregation / multi-node scraping:
 ```json
 {
   "service": {
-    "inference_url": "http://10.0.0.10:8000/v1/completions",
-    "metrics_url": "http://10.0.0.11:8000/metrics",
+    "inference_url": "http://179.165.1.2:8000/v1/completions",
+    "metrics_url": "http://179.165.1.2:8005/metrics",
     "metrics_urls": [
-      "10.0.0.11:8000",
-      "10.0.0.12:8000",
-      "[fd00::13]:8000"
+      {"url": "179.165.1.2:8005", "role": "prefill"},
+      {"url": "179.165.1.3:8005", "role": "decode"}
     ],
     "reset_url": null,
-    "model": "deepseek-v4",
+    "model": "qwen3.5",
     "dp_size": 1,
     "cache_isolation": "auto",
+    "bypass_proxy": true,
     "assume_empty_cache": false
   }
 }
 ```
 
-> When `service.metrics_urls` is set, the CLI prints the **per-pod breakdown table** (and a `Skipped pods` warning if any pod was excluded) **before** the **token-weighted global summary table** (`Overall Actual Hit Rate` and optional `Overall External Hit Rate`); per-engine details remain in `analysis.json` under `actual.by_pod`.
+> When `service.metrics_urls` is set, the CLI prints the **Prefix Cache per-pod table** (`prefill`/`both` only), then the **Decode Pod speculative decoding table** (only if speculative decoding metrics exist; hidden otherwise), and finally the **token-weighted global summary table** (`Overall Actual Hit Rate`, optional `Overall External Hit Rate`, and optional `Overall Spec Acceptance Rate`); per-engine details remain in `analysis.json` under `actual.by_pod` and `actual.spec_decode.by_pod`.
 
 ***
 

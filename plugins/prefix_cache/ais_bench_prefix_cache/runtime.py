@@ -13,17 +13,19 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 from .artifacts import artifact_paths, read_jsonl, validate_artifacts, write_json, write_jsonl
 from .errors import ArtifactValidationError, PrefixCacheError, RuntimeCapabilityError
 from .metrics import (
     MetricSnapshot,
+    SpecDecodeSnapshot,
     diff_metrics,
     diff_spec_decode,
     merge_pod_snapshots,
     metrics_to_dict,
+    parse_decode_pod_metrics,
     parse_metrics,
     parse_pod_metrics,
     snapshot_to_dict,
@@ -31,12 +33,45 @@ from .metrics import (
     summarize_kv_usage,
 )
 from .pipeline import prepare_scenario
-from .scenario import Scenario, load_scenario, new_execution_timestamp, with_execution_timestamp
+from .scenario import (
+    Scenario,
+    iter_metrics_endpoints,
+    load_scenario,
+    new_execution_timestamp,
+    with_execution_timestamp,
+)
 
 
 logger = logging.getLogger(__name__)
 _DEFAULT_URLOPEN = urllib.request.urlopen
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _append_no_proxy_hosts(env: dict[str, str], urls: Sequence[str | None]) -> None:
+    """Append hostnames/IPs from ``urls`` into ``NO_PROXY`` and ``no_proxy`` without touching proxies."""
+    existing: list[str] = []
+    seen: set[str] = set()
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = env.get(key, "")
+        for token in raw.split(","):
+            item = token.strip()
+            if item and item.lower() not in seen:
+                existing.append(item)
+                seen.add(item.lower())
+    for raw_url in urls:
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        try:
+            hostname = urlsplit(raw_url.strip()).hostname
+        except ValueError:
+            continue
+        if hostname and hostname.lower() not in seen:
+            existing.append(hostname)
+            seen.add(hostname.lower())
+    if existing:
+        merged = ",".join(existing)
+        env["NO_PROXY"] = merged
+        env["no_proxy"] = merged
 
 
 def _safe_url(value: str | None) -> str | None:
@@ -124,6 +159,7 @@ class VLLMClient:
         self.scenario = scenario
         self.config = scenario.section("service")
         self.timeout = float(self.config.get("timeout_seconds", 30))
+        self.bypass_proxy = bool(self.config.get("bypass_proxy", True))
         self.base_headers = {"Content-Type": "application/json"}
         if self.config.get("api_key"):
             self.base_headers["Authorization"] = f"Bearer {self.config['api_key']}"
@@ -155,9 +191,10 @@ class VLLMClient:
             len(data) if data is not None else 0,
         )
         try:
+            use_no_proxy = self.bypass_proxy and urllib.request.urlopen is _DEFAULT_URLOPEN
             opener = (
                 _NO_PROXY_OPENER.open(request, timeout=self.timeout)
-                if urllib.request.urlopen is _DEFAULT_URLOPEN
+                if use_no_proxy
                 else urllib.request.urlopen(request, timeout=self.timeout)
             )
             with opener as response:
@@ -348,15 +385,28 @@ class VLLMClient:
                 )
             return self.send_completion(probe_prompt, 1, probe_rank, cache_salt=salt)
 
+        prefill_endpoints = [
+            url
+            for url, role in iter_metrics_endpoints(self.config.get("metrics_urls") or ())
+            if role in {"prefill", "both"}
+        ]
+        prewarm_count = (
+            min(len(prefill_endpoints), 16)
+            if probe_rank is None and len(prefill_endpoints) > 1
+            else 1
+        )
+
         logger.info(
-            "[runtime] phase=cache_salt_probe start round_id=%s chat=%s dp_rank=%s probe_words=%d",
+            "[runtime] phase=cache_salt_probe start round_id=%s chat=%s dp_rank=%s probe_words=%d prewarm_count=%d",
             round_id,
             chat,
             probe_rank,
             probe_tokens,
+            prewarm_count,
         )
         try:
-            send_probe(salt_a)
+            for _ in range(prewarm_count):
+                send_probe(salt_a)
         except RuntimeCapabilityError as exc:
             if exc.status_code in (400, 422):
                 verdict = {
@@ -376,25 +426,40 @@ class VLLMClient:
 
         cached_2 = self._extract_cached_tokens(resp2)
         cached_3 = self._extract_cached_tokens(resp3)
-        if cached_2 is not None and cached_3 is not None:
+        if cached_2 is not None and cached_3 is not None and cached_2 > 0:
             method = "response_usage"
             same_hits = cached_2
             diff_hits = cached_3
         else:
-            method = "metrics_delta"
             delta_same = diff_metrics(snap1, snap2)
             delta_diff = diff_metrics(snap2, snap3)
-            rank_key = probe_rank if probe_rank is not None else 0
-            same_hits = (
-                delta_same.by_rank[rank_key].hits
-                if rank_key in delta_same.by_rank
-                else delta_same.global_hits
-            )
-            diff_hits = (
-                delta_diff.by_rank[rank_key].hits
-                if rank_key in delta_diff.by_rank
-                else delta_diff.global_hits
-            )
+            if (
+                delta_same.by_pod is not None
+                and delta_diff.by_pod is not None
+                and (probe_rank is None or len(prefill_endpoints) > 1)
+            ):
+                metrics_same_hits = delta_same.global_hits
+                metrics_diff_hits = delta_diff.global_hits
+            else:
+                rank_key = probe_rank if probe_rank is not None else 0
+                metrics_same_hits = (
+                    delta_same.by_rank[rank_key].hits
+                    if rank_key in delta_same.by_rank
+                    else delta_same.global_hits
+                )
+                metrics_diff_hits = (
+                    delta_diff.by_rank[rank_key].hits
+                    if rank_key in delta_diff.by_rank
+                    else delta_diff.global_hits
+                )
+            if metrics_same_hits > 0 or cached_2 is None or cached_3 is None:
+                method = "metrics_delta"
+                same_hits = metrics_same_hits
+                diff_hits = metrics_diff_hits
+            else:
+                method = "response_usage"
+                same_hits = cached_2
+                diff_hits = cached_3
 
         if same_hits <= 0:
             verdict = {
@@ -435,31 +500,62 @@ class VLLMClient:
             logger.info("[runtime] metrics snapshot complete summary=%s", _snapshot_summary(snapshot))
             return snapshot
 
-        logger.info("[runtime] multi-pod metrics snapshot start pods=%d", len(metrics_urls))
+        endpoints = iter_metrics_endpoints(metrics_urls)
+        logger.info("[runtime] multi-pod metrics snapshot start pods=%d", len(endpoints))
 
-        def fetch_one(pod_url: str) -> tuple[str, MetricSnapshot]:
+        def fetch_one(
+            pod_url: str,
+            role: str,
+        ) -> tuple[str, str, MetricSnapshot | tuple[SpecDecodeSnapshot | None, str | None, str]]:
             text = self._request(pod_url).decode("utf-8")
-            return pod_url, parse_pod_metrics(
+            if role == "decode":
+                return pod_url, role, parse_decode_pod_metrics(
+                    text, engine_label_map=engine_label_map, model_name=model_name,
+                )
+            return pod_url, role, parse_pod_metrics(
                 text, engine_label_map=engine_label_map, model_name=model_name,
             )
 
         pod_snapshots: dict[str, MetricSnapshot] = {}
+        decode_pod_snapshots: dict[str, tuple[SpecDecodeSnapshot | None, str | None, str]] = {}
         failed_pods: list[str] = []
-        with ThreadPoolExecutor(max_workers=len(metrics_urls)) as executor:
-            futures = {executor.submit(fetch_one, url): url for url in metrics_urls}
+        failed_decode_pods: list[str] = []
+        pod_roles = {url: role for url, role in endpoints}
+        with ThreadPoolExecutor(max_workers=len(endpoints)) as executor:
+            futures = {executor.submit(fetch_one, url, role): (url, role) for url, role in endpoints}
             for future in as_completed(futures):
-                pod_url = futures[future]
+                pod_url, role = futures[future]
                 try:
-                    resolved_url, pod_snap = future.result()
-                    pod_snapshots[resolved_url] = pod_snap
+                    resolved_url, resolved_role, parsed = future.result()
+                    if resolved_role == "decode":
+                        decode_pod_snapshots[resolved_url] = parsed  # type: ignore[assignment]
+                    else:
+                        pod_snapshots[resolved_url] = parsed  # type: ignore[assignment]
                 except (RuntimeCapabilityError, UnicodeDecodeError) as exc:
-                    logger.warning("[runtime] pod metrics fetch failed url=%s error=%s", _safe_url(pod_url), exc)
-                    failed_pods.append(pod_url)
-        snapshot = merge_pod_snapshots(pod_snapshots, failed_pods)
+                    logger.warning(
+                        "[runtime] pod metrics fetch failed url=%s role=%s error=%s",
+                        _safe_url(pod_url),
+                        role,
+                        exc,
+                    )
+                    if role == "decode":
+                        failed_decode_pods.append(pod_url)
+                    else:
+                        failed_pods.append(pod_url)
+        has_decode_endpoints = any(role == "decode" for _, role in endpoints)
+        snapshot = merge_pod_snapshots(
+            pod_snapshots,
+            failed_pods,
+            decode_pod_snapshots=decode_pod_snapshots if has_decode_endpoints else None,
+            failed_decode_pods=failed_decode_pods,
+            pod_roles=pod_roles,
+        )
         logger.info(
-            "[runtime] multi-pod metrics snapshot complete healthy=%d failed=%d",
+            "[runtime] multi-pod metrics snapshot complete healthy_prefill=%d failed_prefill=%d healthy_decode=%d failed_decode=%d",
             len(pod_snapshots),
             len(failed_pods),
+            len(decode_pod_snapshots),
+            len(failed_decode_pods),
         )
         return snapshot
 
@@ -478,7 +574,7 @@ class VLLMClient:
             "ok": True,
             "ranks": sorted(snapshot.by_rank),
             "metric_names": snapshot.metric_names,
-            "spec_decode_available": snapshot.spec_decode is not None,
+            "spec_decode_available": bool(snapshot.spec_decode is not None and snapshot.spec_decode.by_rank),
             "spec_decode_metric_names": (
                 snapshot.spec_decode.metric_names
                 if snapshot.spec_decode is not None
@@ -488,6 +584,12 @@ class VLLMClient:
         if snapshot.by_pod is not None:
             result["pods"] = sorted(snapshot.by_pod)
             result["failed_pods"] = list(snapshot.failed_pods)
+        if snapshot.pod_roles and any(role == "decode" for role in snapshot.pod_roles.values()):
+            result["decode_pods"] = sorted(
+                url for url, role in snapshot.pod_roles.items() if role == "decode"
+            )
+            if snapshot.spec_decode is not None and snapshot.spec_decode.failed_pods:
+                result["failed_decode_pods"] = list(snapshot.spec_decode.failed_pods)
         logger.info("[runtime] phase=precheck complete result=%s", result)
         return result
 
@@ -1051,6 +1153,16 @@ def run_scenario(
     else:
         generated = render_aisbench_config(config_path, scenario)
     env = os.environ.copy()
+    if bool(service_cfg.get("bypass_proxy", True)):
+        _append_no_proxy_hosts(
+            env,
+            [
+                service_cfg.get("inference_url"),
+                service_cfg.get("metrics_url"),
+                service_cfg.get("reset_url"),
+                *(url for url, _ in iter_metrics_endpoints(service_cfg.get("metrics_urls") or ())),
+            ],
+        )
     env["AISBENCH_PREFIX_CACHE_SCENARIO"] = str(scenario.source_path)
     env["AISBENCH_PREFIX_CACHE_MANIFEST"] = str(manifest_path)
     if active_cache_salt is not None:

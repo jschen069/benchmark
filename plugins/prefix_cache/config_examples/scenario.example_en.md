@@ -371,12 +371,13 @@ Theoretical watermarks are always re-simulated in final send order. To model a c
 |---|---|---|
 | `inference_url` | `http://127.0.0.1:8000/v1/completions` | vLLM inference endpoint for probes, warmup, and formal requests. Its path must match the mode used by `prepare`/`run` and `aisbench.model.api_type`. |
 | `metrics_url` | `http://127.0.0.1:8000/metrics` | Single-endpoint Prometheus baseline/after URL. |
-| `metrics_urls` | `[]` | List of Prometheus `/metrics` endpoints for concurrent multi-node / PD-disaggregated scraping. Accepts full URLs or `ip:port`, `[ipv6]:port`, and `ipv6:port` shorthands (normalized to `http://.../metrics`). When non-empty, it takes precedence over `metrics_url`, aggregates healthy pods by token count, and records per-pod details in `actual.by_pod`. |
+| `metrics_urls` | `[]` | List of Prometheus `/metrics` endpoints for concurrent multi-node / PD-disaggregated scraping. Accepts strings (full URL or `ip:port`, `[ipv6]:port`, `ipv6:port`, default role `"both"` for co-located PD) or objects `{"url": "...", "role": "prefill" \| "decode" \| "both"}`. `"prefill"`/`"both"` feed Prefix Cache metrics and display, while `"decode"` feeds only speculative decoding (`vllm:spec_decode_*`) metrics and display (hidden in CLI when unavailable). |
 | `reset_url` | `http://127.0.0.1:8000/reset_prefix_cache` | Clears Prefix Cache before formal statistics. Empty/failed reset requires `assume_empty_cache`. |
 | `model` | `model-name` | Model name in completion/chat requests; also used for exact `model_name` filtering when `/metrics` carries `model_name` labels. |
 | `dp_size` | `2` | Number of routable DP ranks behind the endpoint; used offline and for online probes/warmup/metric validation. See Section 9.1 for multi-node / PD-disaggregated setups. |
 | `assume_empty_cache` | `false` | Continue when reset is unavailable, recording `ASSUME_EMPTY_CACHE`. |
 | `cache_isolation` | `reset` | Cross-round cache isolation policy: `reset` (call `reset_url`), `auto` (probe `cache_salt` and fall back to `block0_reroll`), `cache_salt` (require `cache_salt`), `block0_reroll` (reroll Block 0 per round), or `none` (disable isolation and emit `CACHE_ISOLATION_NONE`). |
+| `bypass_proxy` | `true` | Whether to bypass `HTTP_PROXY` / `HTTPS_PROXY` for target service hosts. When `true`, `VLLMClient` bypasses proxies and target hosts are appended to the AISBench subprocess `NO_PROXY` / `no_proxy` (preserving existing proxies for unrelated outbound traffic); set `false` when an HTTP proxy is required to reach the target service. |
 | `engine_label_map` | `{}` | Explicit Prometheus `engine` to DP-rank mapping; otherwise the trailing number is parsed. |
 | `timeout_seconds` | `30` | HTTP timeout for probes, reset, warmup, and metrics. |
 | `api_key` | `""` | Optional Bearer token. Manifest stores only whether it was configured. |
@@ -384,7 +385,7 @@ Theoretical watermarks are always re-simulated in final send order. To model a c
 
 > The `inference_url` path depends on the execution mode and `aisbench.model.api_type`. With `--mode mm` or text `api_type="chat"`, configure the Chat Completions endpoint (for example, `http://127.0.0.1:8000/v1/chat/completions`). With `--mode text` and default `api_type="completions"`, configure the Completions endpoint (for example, `http://127.0.0.1:8000/v1/completions`). These endpoints are not interchangeable.
 
-> HTTP requests to `service` endpoints bypass `HTTP_PROXY` / `HTTPS_PROXY` environment variables by default so internal inference/metrics traffic is not hijacked by a global proxy.
+> When `service.bypass_proxy` is `true` (default), `VLLMClient` bypasses `HTTP_PROXY` / `HTTPS_PROXY` and target service hosts are appended to the AISBench subprocess `NO_PROXY` / `no_proxy`; set `false` to honor system proxies for both.
 
 Offline commands do not contact the service. Setting `service.metrics_urls` enables concurrent multi-node / PD-disaggregated metrics scraping and token-weighted aggregation.
 
@@ -399,20 +400,24 @@ Choose `dp_size` and `metrics_urls` based on whether the front-end endpoint rout
 2. **PD disaggregation / load-balanced proxy** (proxy schedules requests across Prefill pods without DP-header routing):
    - `inference_url`: unified proxy URL;
    - `dp_size`: **set to `1`** so precheck, warmup, and cold mode do not emit unsupported `X-data-parallel-rank` headers;
-   - `metrics_urls`: all Prefill (or P+D) pod `/metrics` endpoints. `parse_pod_metrics()` parses all `engine` labels exposed by each pod without enforcing `0..dp_size-1`;
+   - `metrics_urls`: tag P/D roles with objects (`"role": "prefill"` for Prefix Cache only, `"role": "decode"` for speculative decoding `vllm:spec_decode_*` only); co-located PD uses plain strings (default `"both"`). At least one `"prefill"` or `"both"` endpoint is required;
    - `cache_isolation`: `"auto"` is recommended (probes `cache_salt` and falls back to `block0_reroll`), or reset externally and set `assume_empty_cache: true`.
 
 Example:
 
 ```json
 "service": {
-  "inference_url": "http://10.0.0.10:8000/v1/completions",
-  "metrics_url": "http://10.0.0.11:8000/metrics",
-  "metrics_urls": ["10.0.0.11:8000", "10.0.0.12:8000", "[fd00::13]:8000"],
+  "inference_url": "http://179.165.1.2:8000/v1/completions",
+  "metrics_url": "http://179.165.1.2:8005/metrics",
+  "metrics_urls": [
+    {"url": "179.165.1.2:8005", "role": "prefill"},
+    {"url": "179.165.1.3:8005", "role": "decode"}
+  ],
   "reset_url": null,
-  "model": "deepseek-v4",
+  "model": "qwen3.5",
   "dp_size": 1,
   "cache_isolation": "auto",
+  "bypass_proxy": true,
   "assume_empty_cache": false
 }
 ```

@@ -430,12 +430,13 @@ jq -r '.runtime.metrics_after.raw_prometheus' "$ANALYSIS" > after.prom
 | `service`                                                | 在线推理服务与指标采集配置。                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `service.inference_url`                                  | vLLM 推理接口地址，例 `"http://127.0.0.1:8000/v1/completions"`；`--mode text` 在 `api_type="completions"`（默认）下使用 Completions 接口，在 `api_type="chat"` 下使用 Chat Completions 接口；`--mode mm` 必须使用 Chat Completions（例 `http://127.0.0.1:8000/v1/chat/completions`）。                                                                                                                                                                                                                                                                                                              |
 | `service.metrics_url`                                    | 单入口 Prometheus 指标接口地址，例 `"http://127.0.0.1:8000/metrics"`。                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `service.metrics_urls`                                   | 多节点 / PD 分离并发抓取的 Prometheus `/metrics` 地址列表，默认 `[]`。每项支持完整 URL（如 `"http://10.0.0.1:8000/metrics"`）或简写 `ip:port`、`[ipv6]:port`、`ipv6:port`（自动补全为 `http://.../metrics`）。非空时优先于 `metrics_url`，并发抓取并容错聚合全局命中率，单 Pod 明细写入 `actual.by_pod`。                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `service.metrics_urls`                                   | 多节点 / PD 分离并发抓取的 Prometheus `/metrics` 地址列表，默认 `[]`。每项支持字符串（完整 URL 或 `ip:port`、`[ipv6]:port`、`ipv6:port`，默认角色 `"both"`，适用于 PD 混部）或对象 `{"url": "...", "role": "prefill" \| "decode" \| "both"}`。非空时优先于 `metrics_url`：`"prefill"`/`"both"` 参与 Prefix Cache 统计与展示，`"decode"` 仅参与投机推理（`vllm:spec_decode_*`）统计与展示（若 D 未开启投机推理则 CLI 自动隐藏 Decode Pod 表）。 |
 | `service.reset_url`                                      | Prefix Cache 重置接口地址，例 `"http://127.0.0.1:8000/reset_prefix_cache"`；为空或失败时仅在 `assume_empty_cache=true` 时继续。                                                                                                                                                                                                                                                                                                                                                                            |
 | `service.model`                                          | 请求体中的服务模型名，例 `"model-name"`。当 `/metrics` 样本带有 `model_name` 标签时，同时用于精确过滤目标模型的指标（避免多模型串扰）。                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `service.dp_size`                                        | 单入口内部可定向路由的 DP rank 数量，默认 `2`；离线用于 cold 路由/warmup 计划，在线用于逐 DP 探活和指标校验。多节点 / PD 分离场景的取值原则见下文[「多节点 / PD 分离与 DP 配置说明」](#多节点--pd-分离与-dp-配置说明)。                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `service.assume_empty_cache`                             | 无重置接口时是否假定缓存为空，默认 `false`；启用后记录 `ASSUME_EMPTY_CACHE`。                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `service.cache_isolation`                                | 跨轮缓存隔离策略，默认 `"reset"`；可选 `"reset"`（调用 `reset_url`）、`"auto"`（探测 `cache_salt`，不支持时回退到 `block0_reroll`）、`"cache_salt"`（强制使用 `cache_salt`）、`"block0_reroll"`（每轮重掷 Block0 绕过旧缓存）、`"none"`（关闭隔离并告警）。                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `service.bypass_proxy`                                   | 是否对目标服务绕过 `HTTP_PROXY` / `HTTPS_PROXY`，默认 `true`。启用时，`VLLMClient` 直接绕过代理，且插件会将 `service` 中目标主机追加到 AISBench 子进程的 `NO_PROXY` / `no_proxy`（保留原代理以不影响访问其他外网地址）；跨隔离网段需走代理时设为 `false`。                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `service.engine_label_map`                               | Prometheus `engine` 标签到 DP rank 的显式映射，默认 `{}`；未配置时尝试解析标签尾部数字。                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `service.timeout_seconds`                                | 探活、预热和指标请求超时秒数，默认 `30`。                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `service.api_key`                                        | 推理服务 Bearer Token，默认 `""`；不会明文落盘。                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -477,7 +478,7 @@ jq -r '.runtime.metrics_after.raw_prometheus' "$ANALYSIS" > after.prom
 2. **PD 分离 / 无 DP Header 定向路由的负载均衡代理**（前端 Proxy 自行调度到多个 Prefill Pod）：
    - `service.inference_url`：填写 Proxy 统一入口 URL；
    - `service.dp_size`：**建议设为 `1`**，避免 precheck/warmup/cold 发送网关不识别的 `X-data-parallel-rank` 请求头；
-   - `service.metrics_urls`：填写全部 Prefill（或 P+D）Pod 的 `/metrics` 地址。多 Pod 抓取使用 `parse_pod_metrics()` 自动识别每个 Pod 内部的全部 `engine`，不强制校验 `0..dp_size-1`；
+   - `service.metrics_urls`：建议用对象显式标注 P/D 角色（`"role": "prefill"` 仅统计 Prefix Cache，`"role": "decode"` 仅统计投机推理 `vllm:spec_decode_*`）；PD 混部直接传字符串数组（默认 `"both"`）。列表必须至少包含一个 `"prefill"` 或 `"both"` 节点；
    - `service.cache_isolation`：建议设为 `"auto"`（探测 `cache_salt`，不支持时回退到 `block0_reroll`），或在外部完成全局重置后设 `assume_empty_cache: true`，避免单点 `reset_url` 无法清空所有 Prefill Pod 的缓存。
 
 PD 分离 / 多节点示例（仅展示 `service` 段）：
@@ -485,23 +486,23 @@ PD 分离 / 多节点示例（仅展示 `service` 段）：
 ```json
 {
   "service": {
-    "inference_url": "http://10.0.0.10:8000/v1/completions",
-    "metrics_url": "http://10.0.0.11:8000/metrics",
+    "inference_url": "http://179.165.1.2:8000/v1/completions",
+    "metrics_url": "http://179.165.1.2:8005/metrics",
     "metrics_urls": [
-      "10.0.0.11:8000",
-      "10.0.0.12:8000",
-      "[fd00::13]:8000"
+      {"url": "179.165.1.2:8005", "role": "prefill"},
+      {"url": "179.165.1.3:8005", "role": "decode"}
     ],
     "reset_url": null,
-    "model": "deepseek-v4",
+    "model": "qwen3.5",
     "dp_size": 1,
     "cache_isolation": "auto",
+    "bypass_proxy": true,
     "assume_empty_cache": false
   }
 }
 ```
 
-> 配置 `service.metrics_urls` 后，CLI 会**先打印逐 Pod 明细表**（及可选 `Skipped pods` 告警），再打印所有健康 Pod **按 token 加权聚合后的全局汇总表**（`Overall Actual Hit Rate` 及可选 `Overall External Hit Rate`）；单 engine 级明细仍保存在 `analysis.json` 的 `actual.by_pod` 中。
+> 配置 `service.metrics_urls` 后，CLI 会**先打印 Prefix Cache 逐 Pod 表**（仅含 `prefill`/`both` 节点），若 `decode`/`both` 节点暴露了投机推理指标则接着打印 **Decode Pod 投机推理接受率表**（未开启投机推理时自动隐藏），最后打印**全局汇总表**（`Overall Actual Hit Rate`、可选 `Overall External Hit Rate` 与可选 `Overall Spec Acceptance Rate`）；单 engine 级明细保存在 `analysis.json` 的 `actual.by_pod` 与 `actual.spec_decode.by_pod` 中。
 
 ***
 

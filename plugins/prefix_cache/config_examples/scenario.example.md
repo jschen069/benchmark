@@ -470,12 +470,13 @@ Zipf 分配：
 |---|---:|---|---|
 | `inference_url` | 否 | `"http://127.0.0.1:8000/v1/completions"` | `run` 的 vLLM 推理接口；probe、warmup 和正式请求均使用，接口路径必须与 `prepare`/`run` 模式及 `aisbench.model.api_type` 匹配。 |
 | `metrics_url` | 否 | `"http://127.0.0.1:8000/metrics"` | 单入口场景 `run` 采集 baseline/after 的 Prometheus 地址。 |
-| `metrics_urls` | 否 | `[]` | 多节点 / PD 分离并发抓取的 Prometheus `/metrics` 地址列表。支持完整 URL 或 `ip:port`、`[ipv6]:port`、`ipv6:port` 简写（自动补全为 `http://.../metrics`）。非空时优先于 `metrics_url`，并发抓取并容错聚合全局命中率，单 Pod/engine 明细写入 `actual.by_pod`。 |
+| `metrics_urls` | 否 | `[]` | 多节点 / PD 分离并发抓取的 Prometheus `/metrics` 地址列表。支持字符串（完整 URL 或 `ip:port`、`[ipv6]:port`、`ipv6:port`，默认角色 `"both"`，适用于 PD 混部）或对象 `{"url": "...", "role": "prefill" \| "decode" \| "both"}`。`"prefill"`/`"both"` 参与 Prefix Cache 统计与展示，`"decode"` 仅参与投机推理（`vllm:spec_decode_*`）统计与展示（若未开启投机推理则 CLI 自动隐藏 Decode Pod 表）。 |
 | `reset_url` | 否 | `"http://127.0.0.1:8000/reset_prefix_cache"` | 正式统计前清空 Prefix Cache；为空或失败时仅在显式启用 `assume_empty_cache` 后继续。 |
 | `model` | 否 | `"model-name"` | completion/chat 请求体中的模型名（不会写入最小 `requests.jsonl`）；当 `/metrics` 样本包含 `model_name` 标签时，同时用于精确过滤目标模型的指标。 |
 | `dp_size` | 否 | `2` | 单入口内部可定向路由的 DP rank 数。离线用于 cold 路由/warmup 计划；在线用于逐 DP 探活、预热和指标完整性校验。多节点 / PD 分离场景取值见 9.1 节。 |
 | `assume_empty_cache` | 否 | `false` | reset 不可用时是否由用户显式保证缓存为空；启用后记录 `ASSUME_EMPTY_CACHE`。 |
 | `cache_isolation` | 否 | `"reset"` | 跨轮缓存隔离策略：`"reset"`（调用 `reset_url`）、`"auto"`（探测 `cache_salt`，不支持时回退 `block0_reroll`）、`"cache_salt"`（强制使用 `cache_salt`）、`"block0_reroll"`（每轮重掷 Block 0 绕过旧缓存）、`"none"`（关闭隔离并记录 `CACHE_ISOLATION_NONE` 告警）。 |
+| `bypass_proxy` | 否 | `true` | 是否对目标服务绕过 `HTTP_PROXY` / `HTTPS_PROXY`。启用时，`VLLMClient` 直接绕过代理，且会将目标主机定向追加到 AISBench 子进程的 `NO_PROXY` / `no_proxy`（不影响其他外网地址）；跨隔离网段需走代理时设为 `false`。 |
 | `engine_label_map` | 否 | `{}` | Prometheus `engine` 标签到 DP rank 的显式映射；未配置时尝试解析标签尾部数字。 |
 | `timeout_seconds` | 否 | `30` | probe、reset、warmup、metrics HTTP 请求超时秒数。 |
 | `api_key` | 否 | `""` | 推理 API Bearer Token。Manifest 不保存明文，只记录是否配置；Scenario 文件本身仍需限制权限。 |
@@ -483,7 +484,7 @@ Zipf 分配：
 
 > `inference_url` 的接口路径取决于执行模式与 `aisbench.model.api_type`：使用 `--mode mm` 或纯文本 `api_type="chat"` 时必须配置为 Chat Completions 接口（例如 `http://127.0.0.1:8000/v1/chat/completions`）；使用 `--mode text` 且 `api_type="completions"`（默认）时必须配置为 Completions 接口（例如 `http://127.0.0.1:8000/v1/completions`）。两者不能混用。
 
-> 插件发往 `service` 各端点的 HTTP 请求默认绕过 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，避免内网推理或指标采集被全局代理劫持。
+> 启用 `service.bypass_proxy`（默认 `true`）时，插件 `VLLMClient` 会绕过 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，并把目标服务主机定向追加到 AISBench 子进程的 `NO_PROXY` / `no_proxy`；设为 `false` 时二者均按系统代理配置转发。
 
 > `inspect`、`prepare`、`validate` 不访问服务；`run` 消费全部在线字段。通过 `service.metrics_urls` 已支持多节点 / PD 分离并发指标采集与按 token 加权聚合。
 
@@ -498,20 +499,24 @@ Zipf 分配：
 2. **PD 分离 / 普通负载均衡代理**（前端 Proxy 自行调度到多个 Prefill Pod，不支持按 Header 指定 DP rank）：
    - `inference_url`：填写 Proxy 统一入口 URL；
    - `dp_size`：**建议设为 `1`**，避免 precheck/warmup/cold 发送网关不识别的 `X-data-parallel-rank`；
-   - `metrics_urls`：填写全部 Prefill（或 P+D）Pod 的 `/metrics`。多 Pod 模式使用 `parse_pod_metrics()` 自动解析每个 Pod 内部的全部 `engine`，不强制校验 `0..dp_size-1`；
+   - `metrics_urls`：建议用对象标注 P/D 角色（`"role": "prefill"` 仅统计 Prefix Cache，`"role": "decode"` 仅统计投机推理 `vllm:spec_decode_*`）；PD 混部保持纯字符串（默认 `"both"`）。列表必须至少包含一个 `"prefill"` 或 `"both"` 节点；
    - `cache_isolation`：建议设为 `"auto"`（探测 `cache_salt`，不支持时自动回退到 `block0_reroll`），或在外部完成全局缓存重置后设 `assume_empty_cache: true`。
 
 示例：
 
 ```json
 "service": {
-  "inference_url": "http://10.0.0.10:8000/v1/completions",
-  "metrics_url": "http://10.0.0.11:8000/metrics",
-  "metrics_urls": ["10.0.0.11:8000", "10.0.0.12:8000", "[fd00::13]:8000"],
+  "inference_url": "http://179.165.1.2:8000/v1/completions",
+  "metrics_url": "http://179.165.1.2:8005/metrics",
+  "metrics_urls": [
+    {"url": "179.165.1.2:8005", "role": "prefill"},
+    {"url": "179.165.1.3:8005", "role": "decode"}
+  ],
   "reset_url": null,
-  "model": "deepseek-v4",
+  "model": "qwen3.5",
   "dp_size": 1,
   "cache_isolation": "auto",
+  "bypass_proxy": true,
   "assume_empty_cache": false
 }
 ```

@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .errors import ScenarioValidationError
 
@@ -25,7 +25,7 @@ _ALLOWED = {
     "prefix_cache.groups": {"count", "assignment", "overrides"},
     "prefix_cache.groups.assignment": {"mode", "exponent", "weights"},
     "prefix_cache.order": {"strategy"},
-    "service": {"inference_url", "metrics_url", "metrics_urls", "reset_url", "model", "dp_size", "assume_empty_cache", "cache_isolation", "engine_label_map", "timeout_seconds", "api_key", "poll_interval_seconds"},
+    "service": {"inference_url", "metrics_url", "metrics_urls", "reset_url", "model", "dp_size", "assume_empty_cache", "cache_isolation", "bypass_proxy", "engine_label_map", "timeout_seconds", "api_key", "poll_interval_seconds"},
     "validation": {"target_warning_pp", "actual_warning_pp"},
     "aisbench": {"config", "work_dir", "extra_args", "dataset", "model", "steady_state"},
     "aisbench.dataset": {"abbr", "input_columns", "output_column", "prompt_template", "pred_role"},
@@ -45,6 +45,7 @@ _MODES = {
     "cache": {"cold", "warmup"},
     "cache_isolation": {"reset", "auto", "cache_salt", "block0_reroll", "none"},
     "api_type": {"completions", "chat"},
+    "metrics_role": {"both", "prefill", "decode"},
 }
 
 
@@ -317,6 +318,37 @@ def _normalize_metrics_endpoint(entry: Any, path: str) -> str:
     return f"http://{host}:{port_part}/metrics"
 
 
+def _normalize_metrics_entry(entry: Any, path: str) -> str | dict[str, str]:
+    """Normalize a metrics_urls item: plain string (role='both') or {'url', 'role'} object."""
+    if isinstance(entry, str):
+        return _normalize_metrics_endpoint(entry, path)
+    if isinstance(entry, dict):
+        unknown = sorted(set(entry) - {"url", "role"})
+        if unknown:
+            raise ScenarioValidationError(f"unknown field: {path}.{unknown[0]}")
+        url = _normalize_metrics_endpoint(entry.get("url"), f"{path}.url")
+        role = entry.get("role", "both")
+        if role not in _MODES["metrics_role"]:
+            raise ScenarioValidationError(
+                f"{path}.role must be one of {sorted(_MODES['metrics_role'])}"
+            )
+        return {"url": url, "role": role}
+    raise ScenarioValidationError(
+        f"{path} must be a URL/host:port string or an object with 'url' and optional 'role'"
+    )
+
+
+def iter_metrics_endpoints(entries: Sequence[Any]) -> list[tuple[str, str]]:
+    """Return ``(normalized_url, role)`` pairs for configured ``service.metrics_urls``."""
+    result: list[tuple[str, str]] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            result.append((str(entry["url"]), str(entry.get("role", "both"))))
+        else:
+            result.append((str(entry), "both"))
+    return result
+
+
 def _resolve_path(base: Path, value: str) -> str:
     """把配置里的路径解析为绝对路径：相对路径以 base 为基准。"""
     path = Path(value)
@@ -533,6 +565,9 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     service["dp_size"] = _positive(service.get("dp_size", 1), "service.dp_size")
     service.setdefault("reset_url", None)
     service.setdefault("assume_empty_cache", False)
+    service.setdefault("bypass_proxy", True)
+    if not isinstance(service["bypass_proxy"], bool):
+        raise ScenarioValidationError("service.bypass_proxy must be a boolean")
     service.setdefault("cache_isolation", "reset")
     if service["cache_isolation"] not in _MODES["cache_isolation"]:
         raise ScenarioValidationError(
@@ -551,11 +586,26 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     service.setdefault("metrics_urls", [])
     metrics_urls = service.get("metrics_urls")
     if not isinstance(metrics_urls, list):
-        raise ScenarioValidationError("service.metrics_urls must be a list of URLs or host:port strings")
-    service["metrics_urls"] = [
-        _normalize_metrics_endpoint(entry, f"service.metrics_urls[{index}]")
+        raise ScenarioValidationError(
+            "service.metrics_urls must be a list of URL/host:port strings or {'url', 'role'} objects"
+        )
+    normalized_metrics_urls = [
+        _normalize_metrics_entry(entry, f"service.metrics_urls[{index}]")
         for index, entry in enumerate(metrics_urls)
     ]
+    seen_metrics_urls: set[str] = set()
+    has_prefix_endpoint = False
+    for url, role in iter_metrics_endpoints(normalized_metrics_urls):
+        if url in seen_metrics_urls:
+            raise ScenarioValidationError(f"duplicate metrics endpoint: {url!r}")
+        seen_metrics_urls.add(url)
+        if role in {"both", "prefill"}:
+            has_prefix_endpoint = True
+    if normalized_metrics_urls and not has_prefix_endpoint:
+        raise ScenarioValidationError(
+            "service.metrics_urls must include at least one 'prefill' or 'both' endpoint"
+        )
+    service["metrics_urls"] = normalized_metrics_urls
     validation = _require_dict(data["validation"], "validation")
     validation.setdefault("target_warning_pp", 1.0)
     validation.setdefault("actual_warning_pp", 5.0)

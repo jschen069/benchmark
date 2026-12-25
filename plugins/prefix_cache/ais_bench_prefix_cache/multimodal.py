@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 from . import __version__
 from .artifacts import sha256_file, write_json, write_jsonl
@@ -627,10 +627,13 @@ def run_multimodal_benchmark(
     request_rate: float = 0,
     cache_isolation: str = "reset",
     metrics_url: str | None = None,
+    metrics_urls: Sequence[Any] | None = None,
     dp_size: int = 1,
     timeout_seconds: float = 30.0,
     engine_label_map: dict[str, Any] | None = None,
     round_id: str | None = None,
+    bypass_proxy: bool = True,
+    block_size: int = 16,
 ) -> list[dict[str, Any]]:
     manifest_file = Path(manifest_path).resolve()
     validation = validate_multimodal_manifest(manifest_file)
@@ -645,8 +648,8 @@ def run_multimodal_benchmark(
         from .runtime import VLLMClient
         from .scenario import Scenario, new_execution_timestamp
 
-        if not metrics_url:
-            raise RuntimeCapabilityError("service.metrics_url is required to probe cache_salt")
+        if not metrics_url and not metrics_urls:
+            raise RuntimeCapabilityError("service.metrics_url or service.metrics_urls is required to probe cache_salt")
         active_round_id = round_id or f"{new_execution_timestamp()}_{uuid.uuid4().hex[:8]}"
         probe_scenario = Scenario(
             manifest_file,
@@ -654,15 +657,17 @@ def run_multimodal_benchmark(
                 "service": {
                     "inference_url": inference_url,
                     "metrics_url": metrics_url,
+                    "metrics_urls": list(metrics_urls or ()),
                     "model": model,
                     "dp_size": dp_size,
                     "timeout_seconds": timeout_seconds,
                     "api_key": api_key,
                     "engine_label_map": engine_label_map or {},
+                    "bypass_proxy": bypass_proxy,
                 }
             },
         )
-        probe = VLLMClient(probe_scenario).probe_cache_salt(16, active_round_id, chat=True)
+        probe = VLLMClient(probe_scenario).probe_cache_salt(block_size, active_round_id, chat=True)
         if not probe["supported"]:
             raise RuntimeCapabilityError(
                 f"multimodal server does not support cache_salt ({probe['reason']}); "
@@ -727,7 +732,19 @@ def run_multimodal_benchmark(
             "perf",
             *map(str, extra_args),
         ]
-        completed = subprocess.run(command, env=os.environ.copy(), check=False)
+        env = os.environ.copy()
+        if bypass_proxy:
+            from .runtime import _append_no_proxy_hosts
+            from .scenario import iter_metrics_endpoints
+            _append_no_proxy_hosts(
+                env,
+                [
+                    inference_url,
+                    metrics_url,
+                    *(url for url, _ in iter_metrics_endpoints(metrics_urls or ())),
+                ],
+            )
+        completed = subprocess.run(command, env=env, check=False)
         if completed.returncode != 0:
             raise PrefixCacheError(
                 f"AISBench multimodal scenario {name} failed with exit code {completed.returncode}"
@@ -790,7 +807,6 @@ def _compute_derived_metrics(common: dict[str, Any], npu_num: int) -> dict[str, 
     output_tp = _extract_common_metric(common, "Output Token Throughput")
     e2e_tp = _extract_common_metric(common, "Total Token Throughput")
     input_tp = _extract_common_metric(common, "Input Token Throughput")
-    prefill_tp = _extract_common_metric(common, "Prefill Token Throughput")
     qps = _extract_common_metric(common, "Request Throughput")
     return {
         "npu_num": npu_num,
@@ -799,7 +815,6 @@ def _compute_derived_metrics(common: dict[str, Any], npu_num: int) -> dict[str, 
         "e2e_throughput": e2e_tp,
         "single_e2e_throughput": e2e_tp / npu_num if e2e_tp is not None else None,
         "input_token_throughput": input_tp,
-        "prefill_token_throughput": prefill_tp,
         "qps": qps,
         "qpm": qps * 60 if qps is not None else None,
     }
@@ -868,12 +883,15 @@ def _build_summary_csv_row(
         "E2EL_P90": _extract_perf_stat(metrics, "E2EL", "P90"),
         "InputTokens_avg": _extract_perf_stat(metrics, "InputTokens", "Average"),
         "OutputTokens_avg": _extract_perf_stat(metrics, "OutputTokens", "Average"),
+        "OutputTokenThroughput_avg": _extract_perf_stat(metrics, "OutputTokenThroughput", "Average"),
+        "OutputTokenThroughput_P90": _extract_perf_stat(metrics, "OutputTokenThroughput", "P90"),
+        "PrefillTokenThroughput_avg": _extract_perf_stat(metrics, "PrefillTokenThroughput", "Average"),
+        "PrefillTokenThroughput_P90": _extract_perf_stat(metrics, "PrefillTokenThroughput", "P90"),
         "output_throughput": derived["output_throughput"],
         "single_output_throughput": derived["single_output_throughput"],
         "e2e_throughput": derived["e2e_throughput"],
         "single_e2e_throughput": derived["single_e2e_throughput"],
         "input_token_throughput": derived["input_token_throughput"],
-        "prefill_token_throughput": derived["prefill_token_throughput"],
         "qps": derived["qps"],
         "qpm": derived["qpm"],
         "concurrency": _extract_common_metric(common, "Concurrency"),
@@ -904,7 +922,16 @@ def report_performance(
     with csv_path.open(encoding="utf-8-sig", newline="") as source:
         for row in csv.DictReader(source):
             name = row.get("Performance Parameters")
-            if name in {"E2EL", "TTFT", "TPOT", "ITL", "InputTokens", "OutputTokens"}:
+            if name in {
+                "E2EL",
+                "TTFT",
+                "TPOT",
+                "ITL",
+                "InputTokens",
+                "OutputTokens",
+                "OutputTokenThroughput",
+                "PrefillTokenThroughput",
+            }:
                 metrics[name] = {
                     key: value
                     for key, value in row.items()
