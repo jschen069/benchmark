@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -21,8 +22,10 @@ from .metrics import (
     MetricSnapshot,
     diff_metrics,
     diff_spec_decode,
+    merge_pod_snapshots,
     metrics_to_dict,
     parse_metrics,
+    parse_pod_metrics,
     snapshot_to_dict,
     spec_decode_to_dict,
     summarize_kv_usage,
@@ -32,6 +35,8 @@ from .scenario import Scenario, load_scenario, new_execution_timestamp, with_exe
 
 
 logger = logging.getLogger(__name__)
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _safe_url(value: str | None) -> str | None:
@@ -150,7 +155,12 @@ class VLLMClient:
             len(data) if data is not None else 0,
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            opener = (
+                _NO_PROXY_OPENER.open(request, timeout=self.timeout)
+                if urllib.request.urlopen is _DEFAULT_URLOPEN
+                else urllib.request.urlopen(request, timeout=self.timeout)
+            )
+            with opener as response:
                 raw = response.read()
                 logger.info(
                     "[runtime] HTTP request complete method=%s url=%s dp_rank=%s status=%s response_bytes=%d elapsed_seconds=%.6f",
@@ -241,6 +251,7 @@ class VLLMClient:
         dp_rank: int | None = None,
         *,
         cache_salt: str | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """发送一条非流式 chat completion 请求并解析 JSON 响应。"""
         body: dict[str, Any] = {
@@ -250,6 +261,10 @@ class VLLMClient:
             "temperature": 0,
             "stream": False,
         }
+        if extra_body:
+            for key, value in extra_body.items():
+                if key not in {"model", "messages", "max_tokens", "stream"}:
+                    body[key] = value
         if cache_salt is not None:
             body["cache_salt"] = cache_salt
         raw = self._request(self.config["inference_url"], "POST", body, dp_rank)
@@ -257,6 +272,43 @@ class VLLMClient:
             return json.loads(raw)
         except json.JSONDecodeError as exc:
             raise RuntimeCapabilityError("vLLM chat completion returned invalid JSON") from exc
+
+    def _use_chat_api(self) -> bool:
+        model_cfg = self.scenario.data.get("aisbench", {}).get("model", {})
+        return model_cfg.get("api_type") == "chat"
+
+    def _chat_extra_body(self) -> dict[str, Any]:
+        model_cfg = self.scenario.data.get("aisbench", {}).get("model", {})
+        gen_kwargs = model_cfg.get("generation_kwargs") or {}
+        extra: dict[str, Any] = {}
+        raw_template_kwargs = gen_kwargs.get("chat_template_kwargs")
+        if isinstance(raw_template_kwargs, dict):
+            extra["chat_template_kwargs"] = dict(raw_template_kwargs)
+        if model_cfg.get("enable_thinking"):
+            template_kwargs = dict(extra.get("chat_template_kwargs") or {})
+            template_kwargs["enable_thinking"] = True
+            extra["chat_template_kwargs"] = template_kwargs
+        return extra
+
+    def _send_text_request(
+        self,
+        prompt: str,
+        max_tokens: int,
+        dp_rank: int | None = None,
+        *,
+        cache_salt: str | None = None,
+    ) -> dict[str, Any]:
+        if self._use_chat_api():
+            return self.send_chat_completion(
+                [{"role": "user", "content": prompt}],
+                max_tokens,
+                dp_rank,
+                cache_salt=cache_salt,
+                extra_body=self._chat_extra_body() or None,
+            )
+        if cache_salt is not None:
+            return self.send_completion(prompt, max_tokens, dp_rank, cache_salt=cache_salt)
+        return self.send_completion(prompt, max_tokens, dp_rank)
 
     @staticmethod
     def _extract_cached_tokens(response: dict[str, Any]) -> int | None:
@@ -292,6 +344,7 @@ class VLLMClient:
                     1,
                     probe_rank,
                     cache_salt=salt,
+                    extra_body=self._chat_extra_body() or None,
                 )
             return self.send_completion(probe_prompt, 1, probe_rank, cache_salt=salt)
 
@@ -371,11 +424,43 @@ class VLLMClient:
         return verdict
 
     def snapshot(self) -> MetricSnapshot:
-        """抓取当前 Prefix Cache 指标快照（用于基线/结束对比）。"""
-        logger.info("[runtime] metrics snapshot start url=%s", _safe_url(self.config["metrics_url"]))
-        text = self._request(self.config["metrics_url"]).decode("utf-8")
-        snapshot = parse_metrics(text, self.scenario.dp_size, self.config.get("engine_label_map"))
-        logger.info("[runtime] metrics snapshot complete summary=%s", _snapshot_summary(snapshot))
+        """抓取当前 Prefix Cache 指标快照（支持单入口或多节点/PD 分离并发抓取）。"""
+        metrics_urls = list(self.config.get("metrics_urls") or ())
+        model_name = self.config.get("model")
+        engine_label_map = self.config.get("engine_label_map")
+        if not metrics_urls:
+            logger.info("[runtime] metrics snapshot start url=%s", _safe_url(self.config["metrics_url"]))
+            text = self._request(self.config["metrics_url"]).decode("utf-8")
+            snapshot = parse_metrics(text, self.scenario.dp_size, engine_label_map, model_name=model_name)
+            logger.info("[runtime] metrics snapshot complete summary=%s", _snapshot_summary(snapshot))
+            return snapshot
+
+        logger.info("[runtime] multi-pod metrics snapshot start pods=%d", len(metrics_urls))
+
+        def fetch_one(pod_url: str) -> tuple[str, MetricSnapshot]:
+            text = self._request(pod_url).decode("utf-8")
+            return pod_url, parse_pod_metrics(
+                text, engine_label_map=engine_label_map, model_name=model_name,
+            )
+
+        pod_snapshots: dict[str, MetricSnapshot] = {}
+        failed_pods: list[str] = []
+        with ThreadPoolExecutor(max_workers=len(metrics_urls)) as executor:
+            futures = {executor.submit(fetch_one, url): url for url in metrics_urls}
+            for future in as_completed(futures):
+                pod_url = futures[future]
+                try:
+                    resolved_url, pod_snap = future.result()
+                    pod_snapshots[resolved_url] = pod_snap
+                except (RuntimeCapabilityError, UnicodeDecodeError) as exc:
+                    logger.warning("[runtime] pod metrics fetch failed url=%s error=%s", _safe_url(pod_url), exc)
+                    failed_pods.append(pod_url)
+        snapshot = merge_pod_snapshots(pod_snapshots, failed_pods)
+        logger.info(
+            "[runtime] multi-pod metrics snapshot complete healthy=%d failed=%d",
+            len(pod_snapshots),
+            len(failed_pods),
+        )
         return snapshot
 
     def precheck(self) -> dict[str, Any]:
@@ -383,9 +468,13 @@ class VLLMClient:
         logger.info("[runtime] phase=precheck start dp_size=%d", self.scenario.dp_size)
         for rank in range(self.scenario.dp_size):
             logger.info("[runtime] phase=precheck probe rank=%d routed=%s", rank, self.scenario.dp_size > 1)
-            self.send_completion(f"prefix-cache-capability-probe-{rank}", 1, rank if self.scenario.dp_size > 1 else None)
+            self._send_text_request(
+                f"prefix-cache-capability-probe-{rank}",
+                1,
+                rank if self.scenario.dp_size > 1 else None,
+            )
         snapshot = self.snapshot()
-        result = {
+        result: dict[str, Any] = {
             "ok": True,
             "ranks": sorted(snapshot.by_rank),
             "metric_names": snapshot.metric_names,
@@ -396,6 +485,9 @@ class VLLMClient:
                 else {}
             ),
         }
+        if snapshot.by_pod is not None:
+            result["pods"] = sorted(snapshot.by_pod)
+            result["failed_pods"] = list(snapshot.failed_pods)
         logger.info("[runtime] phase=precheck complete result=%s", result)
         return result
 
@@ -458,14 +550,14 @@ class VLLMClient:
                 item.get("max_tokens", 1),
             )
             if cache_salt is not None:
-                self.send_completion(
+                self._send_text_request(
                     item["prompt"],
                     int(item.get("max_tokens", 1)),
                     rank,
                     cache_salt=cache_salt,
                 )
             else:
-                self.send_completion(item["prompt"], int(item.get("max_tokens", 1)), rank)
+                self._send_text_request(item["prompt"], int(item.get("max_tokens", 1)), rank)
             result = {"group_id": item["group_id"], "dp_rank": item["dp_rank"], "success": True, "elapsed_seconds": time.perf_counter() - started}
             results.append(result)
             logger.info("[runtime] phase=warmup request_complete result=%s", result)
@@ -890,7 +982,12 @@ def run_scenario(
         isolation_info["effective"] = "block0_reroll"
         isolation_info.update(reroll_meta)
     elif configured_isolation in {"cache_salt", "auto"}:
-        probe = client.probe_cache_salt(scenario.block_size, active_round_id)
+        use_chat_probe = getattr(client, "_use_chat_api", lambda: False)()
+        probe = (
+            client.probe_cache_salt(scenario.block_size, active_round_id, chat=True)
+            if use_chat_probe
+            else client.probe_cache_salt(scenario.block_size, active_round_id)
+        )
         isolation_info["probe"] = probe
         if probe["supported"]:
             active_cache_salt = f"{scenario.run_id}:{active_round_id}"
@@ -1012,8 +1109,9 @@ def run_scenario(
         ],
     }
     for rank, stats in kv_summary["by_dp"].items():
-        actual_dict["by_dp"][rank]["kv_cache_usage_peak"] = stats["peak"]
-        actual_dict["by_dp"][rank]["kv_cache_usage_avg"] = stats["avg"]
+        if rank in actual_dict["by_dp"]:
+            actual_dict["by_dp"][rank]["kv_cache_usage_peak"] = stats["peak"]
+            actual_dict["by_dp"][rank]["kv_cache_usage_avg"] = stats["avg"]
     actual_dict["global_kv_cache_usage_peak"] = kv_summary["global_peak"]
     actual_dict["global_kv_cache_usage_avg"] = kv_summary["global_avg"]
     logger.info("[runtime] kv_cache_polling summary=%s", kv_summary)
@@ -1083,8 +1181,18 @@ def analyze_snapshots(manifest_path: Path | str, baseline_path: Path | str, afte
     manifest = _read_json(manifest_file)
     effective = manifest["effective_config"]
     service = effective["service"]
-    baseline = parse_metrics(Path(baseline_path).read_text(encoding="utf-8"), int(service["dp_size"]), service.get("engine_label_map"))
-    after = parse_metrics(Path(after_path).read_text(encoding="utf-8"), int(service["dp_size"]), service.get("engine_label_map"))
+    baseline = parse_metrics(
+        Path(baseline_path).read_text(encoding="utf-8"),
+        int(service["dp_size"]),
+        service.get("engine_label_map"),
+        model_name=service.get("model"),
+    )
+    after = parse_metrics(
+        Path(after_path).read_text(encoding="utf-8"),
+        int(service["dp_size"]),
+        service.get("engine_label_map"),
+        model_name=service.get("model"),
+    )
     actual = diff_metrics(baseline, after)
     actual_dict = metrics_to_dict(actual)
     actual_dict["spec_decode"] = spec_decode_to_dict(

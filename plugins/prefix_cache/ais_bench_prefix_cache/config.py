@@ -151,19 +151,27 @@ def build_model_config(scenario_path: str | Path) -> dict:
     """构造 AISBench 的模型（推理服务）配置字典。
 
     从场景的 service/tokenizer/aisbench.model 段取出连接与运行参数，
-    封装为 VLLMPrefixCacheAPI。默认启用流式响应以采集 TTFT/TPOT/ITL，
-    用户也可在 Scenario 中显式关闭。
+    按 api_type 封装为 VLLMPrefixCacheAPI 或 VLLMPrefixCacheChatAPI。
+    默认启用流式响应以采集 TTFT/TPOT/ITL，用户也可在 Scenario 中显式关闭。
     """
-    from .models import VLLMPrefixCacheAPI
-
     logger.info("[aisbench-config] build_model_config start scenario=%s", scenario_path)
     scenario = load_scenario(scenario_path)
     _, manifest = _manifest(scenario)
     service = scenario.section("service")
     tokenizer = scenario.section("tokenizer")
     model_cfg = scenario.section("aisbench")["model"]
+    use_chat = model_cfg.get("api_type") == "chat"
+    if use_chat:
+        from .models import VLLMPrefixCacheChatAPI as model_type
+    else:
+        from .models import VLLMPrefixCacheAPI as model_type
+    generation_kwargs = copy.deepcopy(model_cfg["generation_kwargs"])
+    if model_cfg.get("enable_thinking"):
+        chat_template_kwargs = dict(generation_kwargs.get("chat_template_kwargs") or {})
+        chat_template_kwargs["enable_thinking"] = True
+        generation_kwargs["chat_template_kwargs"] = chat_template_kwargs
     result = dict(
-        type=VLLMPrefixCacheAPI,
+        type=model_type,
         # attr 是 ais_bench 区分 service/local 模型的类型字段：DefaultPerfSummarizer
         # 只汇总 attr=="service" 的模型（且此处不带默认值），缺失会导致汇总（含
         # TTFT/TPOT/ITL）被静默跳过。与 abbr（结果目录命名）无关，必须显式给出。
@@ -176,7 +184,8 @@ def build_model_config(scenario_path: str | Path) -> dict:
         stream=model_cfg["stream"],
         max_out_len=model_cfg["max_out_len"],
         retry=model_cfg["retry"],
-        generation_kwargs=copy.deepcopy(model_cfg["generation_kwargs"]),
+        request_rate=model_cfg["request_rate"],
+        generation_kwargs=generation_kwargs,
         batch_size=model_cfg["batch_size"],
     )
     cache_salt = os.environ.get("AISBENCH_PREFIX_CACHE_CACHE_SALT")

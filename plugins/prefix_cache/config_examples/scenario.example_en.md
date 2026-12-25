@@ -29,7 +29,7 @@ This document explains every field in [scenario.example.json](scenario.example.j
 | `aisbench` | No | AISBench config, work directory, and extra CLI arguments used by `run`. |
 | `multimodal` | In `--mode mm` | MMMU Parquet directory and selected multimodal scenarios. |
 
-Nested objects also use strict allowlists. In particular, `corpus.selection` accepts `mode`, `values`, `indices`, and `question_sha256`; input/output length objects accept the modes and fields described below; `aisbench` accepts `config`, `work_dir`, `extra_args`, `steady_state`, `dataset`, and `model`; `aisbench.dataset` accepts `abbr`, `input_columns`, `output_column`, `prompt_template`, and `pred_role`; and `aisbench.model` accepts `abbr`, `attr`, `stream`, `max_out_len`, `retry`, `batch_size`, and `generation_kwargs`.
+Nested objects also use strict allowlists. In particular, `corpus.selection` accepts `mode`, `values`, `indices`, and `question_sha256`; input/output length objects accept the modes and fields described below; `aisbench` accepts `config`, `work_dir`, `extra_args`, `steady_state`, `dataset`, and `model`; `aisbench.dataset` accepts `abbr`, `input_columns`, `output_column`, `prompt_template`, and `pred_role`; and `aisbench.model` accepts `abbr`, `attr`, `stream`, `max_out_len`, `retry`, `batch_size`, `request_rate`, `api_type`, `enable_thinking`, and `generation_kwargs`.
 
 ## 3. `schema_version`
 
@@ -360,7 +360,8 @@ IDs must be `group-0` through `group-(count-1)`. Input/output support all global
 - `within_group_shuffle`: shuffle within each Group, then output by Group;
 - `interleave`: rotate across Groups (default, useful for multi-tenant traffic);
 - `global_shuffle`: deterministic global shuffle;
-- `input_len_asc`: sort each Group short-to-long, then rotate across Groups; equal lengths retain stable order.
+- `input_len_asc`: sort each Group short-to-long, then rotate across Groups; equal lengths retain stable order;
+- `palindrome`: alternating reversed order; reverses even-indexed interleaved rounds (`0, 2, 4, ...`) to simulate oscillating hotspots and cache eviction.
 
 Theoretical watermarks are always re-simulated in final send order. To model a cold cache growing from short to long requests, combine `mode="cold"` and `strategy="input_len_asc"`. `LaneSequencer` serializes each `(group_id, dp_rank)` lane while independent Groups/DPs remain concurrent.
 
@@ -368,20 +369,53 @@ Theoretical watermarks are always re-simulated in final send order. To model a c
 
 | Field | Default | Purpose |
 |---|---|---|
-| `inference_url` | `http://127.0.0.1:8000/v1/completions` | vLLM inference endpoint for probes, warmup, and formal requests. Its path must match the mode used by `prepare`/`run`. |
-| `metrics_url` | `http://127.0.0.1:8000/metrics` | Prometheus baseline/after endpoint. |
+| `inference_url` | `http://127.0.0.1:8000/v1/completions` | vLLM inference endpoint for probes, warmup, and formal requests. Its path must match the mode used by `prepare`/`run` and `aisbench.model.api_type`. |
+| `metrics_url` | `http://127.0.0.1:8000/metrics` | Single-endpoint Prometheus baseline/after URL. |
+| `metrics_urls` | `[]` | List of Prometheus `/metrics` endpoints for concurrent multi-node / PD-disaggregated scraping. Accepts full URLs or `ip:port`, `[ipv6]:port`, and `ipv6:port` shorthands (normalized to `http://.../metrics`). When non-empty, it takes precedence over `metrics_url`, aggregates healthy pods by token count, and records per-pod details in `actual.by_pod`. |
 | `reset_url` | `http://127.0.0.1:8000/reset_prefix_cache` | Clears Prefix Cache before formal statistics. Empty/failed reset requires `assume_empty_cache`. |
-| `model` | `model-name` | Model name in completion requests. |
-| `dp_size` | `2` | DP ranks behind the one HTTP endpoint; used offline and for online probes/warmup/metric validation. |
+| `model` | `model-name` | Model name in completion/chat requests; also used for exact `model_name` filtering when `/metrics` carries `model_name` labels. |
+| `dp_size` | `2` | Number of routable DP ranks behind the endpoint; used offline and for online probes/warmup/metric validation. See Section 9.1 for multi-node / PD-disaggregated setups. |
 | `assume_empty_cache` | `false` | Continue when reset is unavailable, recording `ASSUME_EMPTY_CACHE`. |
+| `cache_isolation` | `reset` | Cross-round cache isolation policy: `reset` (call `reset_url`), `auto` (probe `cache_salt` and fall back to `block0_reroll`), `cache_salt` (require `cache_salt`), `block0_reroll` (reroll Block 0 per round), or `none` (disable isolation and emit `CACHE_ISOLATION_NONE`). |
 | `engine_label_map` | `{}` | Explicit Prometheus `engine` to DP-rank mapping; otherwise the trailing number is parsed. |
 | `timeout_seconds` | `30` | HTTP timeout for probes, reset, warmup, and metrics. |
 | `api_key` | `""` | Optional Bearer token. Manifest stores only whether it was configured. |
 | `poll_interval_seconds` | `5.0` | KV gauge polling interval during formal scoring; `0` disables polling while baseline/after remain enabled. |
 
-> The `inference_url` path depends on the execution mode. With `--mode mm`, configure the Chat Completions endpoint (for example, `http://127.0.0.1:8000/v1/chat/completions`). With `--mode text`, configure the Completions endpoint (for example, `http://127.0.0.1:8000/v1/completions`). These endpoints are not interchangeable.
+> The `inference_url` path depends on the execution mode and `aisbench.model.api_type`. With `--mode mm` or text `api_type="chat"`, configure the Chat Completions endpoint (for example, `http://127.0.0.1:8000/v1/chat/completions`). With `--mode text` and default `api_type="completions"`, configure the Completions endpoint (for example, `http://127.0.0.1:8000/v1/completions`). These endpoints are not interchangeable.
 
-Offline commands do not contact the service. The plugin supports one endpoint with internal multiple DP ranks, not multiple independent vLLM instances.
+> HTTP requests to `service` endpoints bypass `HTTP_PROXY` / `HTTPS_PROXY` environment variables by default so internal inference/metrics traffic is not hijacked by a global proxy.
+
+Offline commands do not contact the service. Setting `service.metrics_urls` enables concurrent multi-node / PD-disaggregated metrics scraping and token-weighted aggregation.
+
+### 9.1 Multi-Node / PD Disaggregation and DP Configuration
+
+Choose `dp_size` and `metrics_urls` based on whether the front-end endpoint routes `X-data-parallel-rank` across nodes:
+
+1. **Unified gateway supporting `X-data-parallel-rank` cross-node routing** (e.g., 2 nodes × 2 DP each = 4 routable DP ranks):
+   - `inference_url`: unified gateway URL;
+   - `dp_size`: total routable DP ranks (e.g., `4`);
+   - `metrics_urls`: all node/pod `/metrics` endpoints (`ip:port` shorthands accepted).
+2. **PD disaggregation / load-balanced proxy** (proxy schedules requests across Prefill pods without DP-header routing):
+   - `inference_url`: unified proxy URL;
+   - `dp_size`: **set to `1`** so precheck, warmup, and cold mode do not emit unsupported `X-data-parallel-rank` headers;
+   - `metrics_urls`: all Prefill (or P+D) pod `/metrics` endpoints. `parse_pod_metrics()` parses all `engine` labels exposed by each pod without enforcing `0..dp_size-1`;
+   - `cache_isolation`: `"auto"` is recommended (probes `cache_salt` and falls back to `block0_reroll`), or reset externally and set `assume_empty_cache: true`.
+
+Example:
+
+```json
+"service": {
+  "inference_url": "http://10.0.0.10:8000/v1/completions",
+  "metrics_url": "http://10.0.0.11:8000/metrics",
+  "metrics_urls": ["10.0.0.11:8000", "10.0.0.12:8000", "[fd00::13]:8000"],
+  "reset_url": null,
+  "model": "deepseek-v4",
+  "dp_size": 1,
+  "cache_isolation": "auto",
+  "assume_empty_cache": false
+}
+```
 
 ## 10. `validation`
 
@@ -423,6 +457,9 @@ Units are percentage points, not relative percent. Both are warning-only and do 
 | `max_out_len` | `1` | Fallback maximum output; full-row `max_tokens` takes precedence. |
 | `retry` | `2` | Non-negative API retry count. |
 | `batch_size` | `1` | Positive concurrency base; a cold lane remains serialized by the plugin. |
+| `request_rate` | `0` | Maximum request send rate (req/s), defaults to `0` (unlimited), range `[0, 64000]`; supported in text and multimodal modes and enables `--request-rate` override via `aisbench.extra_args`. |
+| `api_type` | `completions` | Text-mode API type: `completions` or `chat`. `chat` selects `VLLMPrefixCacheChatAPI` (with `X-data-parallel-rank` routing and chat-formatted precheck/warmup/cache_salt probes) and must match `service.inference_url`. |
+| `enable_thinking` | `false` | Boolean; merges `enable_thinking: true` into `generation_kwargs.chat_template_kwargs` and requires `api_type="chat"` in text mode. |
 | `generation_kwargs` | `{'temperature':0,'ignore_eos':true}` | JSON generation parameters merged into vLLM requests. |
 
 The complete `aisbench` section may be omitted and omitted fields receive current defaults. `config` and `work_dir` must be non-empty strings. `steady_state` must be a boolean (default `false`). `extra_args` must be a JSON object whose keys are CLI option names beginning with `-`; the default is `{}`. The old flat string-list form is rejected, so migrate `["--num-warmups","0"]` to `{"--num-warmups":0}`. Plugin types, artifact paths, routing, and inferencer contracts are not replaceable through Scenario.
@@ -479,7 +516,7 @@ Checks rows, fields, order, correspondence, and SHA-256 without generating or co
 
 ### 15.4 `run`
 
-Finds the latest prepared Manifest for the Scenario, reuses its execution timestamp, and infers text/mm mode from the Manifest. If none exists, run `prepare --mode text|mm` first. It then runs the matching AISBench flow; text mode additionally performs per-DP probes, reset, optional Group × DP warmup, baseline, AISBench perf, after capture, and counter deltas. `--config <path>` is supported only in text mode. At completion, text mode prints a timestamped result heading, a five-metric summary table, and the complete analysis path; mm mode prints the AISBench multimodal task result as JSON and exposes performance metrics through `report`. Plugin logs go to `.run.log`, while AISBench child stdout/stderr remains visible in the terminal.
+Finds the latest prepared Manifest for the Scenario, reuses its execution timestamp, and infers text/mm mode from the Manifest. If none exists, run `prepare --mode text|mm` first. It then runs the matching AISBench flow; text mode additionally performs per-DP probes, cross-round cache isolation per `service.cache_isolation` (default `reset`), optional Group × DP warmup, baseline, AISBench perf, after capture, and counter deltas. `--config <path>` is supported only in text mode. Optional flags include `--repeat N` (default `1`, runs multiple rounds in one command for text/mm), `--npu-num N` (computes per-card throughput and QPS/QPM derived metrics), and `--append-csv <path>` (atomically appends/merges rows into a cumulative summary CSV); `report --manifest <path>` also accepts `--npu-num` and `--append-csv`. At completion, text mode prints a timestamped result heading; in multi-node / PD-disaggregated mode, it prints the **per-pod breakdown table** (`Queries`, `Hits`, `Hit Rate`, and optional `Ext. Hit Rate`) and any `[WARNING] Skipped pods (...)` line **first**, followed by the overall summary table (token-weighted global hit rate across healthy pods, appending `Overall External Hit Rate` when `vllm:external_prefix_cache_*` is exposed) and the complete analysis path; single-node output is unchanged, and per-engine details remain in `analysis.json`. mm mode prints the AISBench multimodal task result as JSON and exposes performance metrics through `report`. Plugin logs go to `.run.log`, while AISBench child stdout/stderr remains visible in the terminal.
 
 ### 15.5 `analyze`
 
@@ -533,7 +570,7 @@ Optional `groups.<group_id>.boundary_repairs` records repairs to the single Grou
 
 `requests.input_length_summary` and `output_length_summary` contain `min`, `max`, `mean`, `p50`, `p90`, `p95`, `p99`, and up to ten non-empty bins. Each bin has `min`, `max`, and `count`; the fixed width is `max(1, ceil((global_max-global_min+1)/10))`.
 
-`effective_config` records timestamped run/output values and resolved paths. `service.api_key` is replaced by the boolean `api_key_configured`; plaintext secrets are never stored. Group entries include `canonical_prefix_sha256`, `canonical_prefix_tokens`, `max_shared_prefix_tokens`, GSM8K indices/hashes, reachability, and theoretical rate. `warmup.plan` entries contain `request_id`, `group_id`, `dp_rank`, `prompt`, `input_tokens`, `shared_prefix_tokens`, `max_tokens`, and `included_in_formal_statistics=false`.
+`effective_config` records timestamped run/output values and resolved paths (including `service.metrics_urls`, `service.cache_isolation`, and `aisbench.model.{request_rate,api_type,enable_thinking}`). `service.api_key` is replaced by the boolean `api_key_configured`; plaintext secrets are never stored. Group entries include `canonical_prefix_sha256`, `canonical_prefix_tokens`, `max_shared_prefix_tokens`, GSM8K indices/hashes, reachability, and theoretical rate. `warmup.plan` entries contain `request_id`, `group_id`, `dp_rank`, `prompt`, `input_tokens`, `shared_prefix_tokens`, `max_tokens`, and `included_in_formal_statistics=false`.
 
 Artifact metadata uses `name`, `path`, `rows` (JSONL only), `bytes`, and `sha256`; analysis uses `sha256_at_prepare` because run/analyze legitimately rewrites it.
 
@@ -550,7 +587,7 @@ Artifact metadata uses `name`, `path`, `rows` (JSONL only), `bytes`, and `sha256
 | `runtime` | Online phases, probes, reset/warmup, AISBench exit code, and metric snapshots. |
 | `actual` | Formal after-baseline query/hit deltas and KV usage. |
 | `theory_actual_difference_pp` and signed/absolute variants | Actual-versus-theory differences. |
-| `warnings` | `TARGET_UNREACHABLE`, `TARGET_DEVIATION`, `TRAJECTORY_BEST_EFFORT`, `ACTUAL_DEVIATION`, or `ASSUME_EMPTY_CACHE`. |
+| `warnings` | `TARGET_UNREACHABLE`, `TARGET_DEVIATION`, `TRAJECTORY_BEST_EFFORT`, `ACTUAL_DEVIATION`, `ASSUME_EMPTY_CACHE`, `CACHE_ISOLATION_NONE`, or `CACHE_ISOLATION_FALLBACK`. |
 
 ### 17.1 Validation and warnings
 
@@ -562,9 +599,9 @@ Artifact metadata uses `name`, `path`, `rows` (JSONL only), `bytes`, and `sha256
 
 ### 17.3 Runtime and metric snapshots
 
-`runtime.phases` normally lists `precheck`, `reset`, optional `warmup`, `baseline`, `formal`, and `after`. `runtime.precheck` records success, recognized DP ranks, and matched metric names. `runtime.warmup[]` records Group, DP, success, and elapsed seconds. `runtime.aisbench_exit_code` is the child process code.
+`runtime.phases` normally lists `precheck`, `reset` (or `isolation:*`), optional `warmup`, `baseline`, `formal`, and `after`. `runtime.precheck` records success, recognized DP ranks, matched metric names (including optional `external_queries`/`external_hits`), and—in multi-node mode—`pods` and `failed_pods`. `runtime.cache_isolation` records `configured`, `effective`, `round_id`, and optional `probe`, `cache_salt`, and `round_analysis_path`. `runtime.warmup[]` records Group, DP, success, and elapsed seconds. `runtime.aisbench_exit_code` is the child process code.
 
-`metrics_baseline` is captured after reset/warmup and before formal perf; `metrics_after` is captured afterward. Both include metric names, per-DP cumulative `queries`/`hits`, instantaneous `kv_cache_usage`, structured `spec_decode` values, and raw Prometheus text. Formal counters use `after - baseline`; KV gauges are not subtracted.
+`metrics_baseline` is captured after reset/warmup and before formal perf; `metrics_after` is captured afterward. Both include metric names, per-DP cumulative `queries`/`hits` (and optional `external_queries`/`external_hits`), instantaneous `kv_cache_usage`, optional multi-pod `by_pod` and `failed_pods`, structured `spec_decode` values, and raw Prometheus text. Formal counters use `after - baseline`; KV gauges are not subtracted.
 
 Speculative-decoding counters use the same delta treatment. The parser accepts `vllm:spec_decode_num_drafts[_total]`, `vllm:spec_decode_num_{draft,accepted,emitted}_tokens[_total]`, plus optional gauges. `actual.spec_decode` contains `global_drafts`, `global_draft_tokens`, `global_accepted_tokens`, `global_emitted_tokens`, `global_draft_acceptance_rate = accepted/draft_tokens`, `global_mean_acceptance_length = 1 + accepted/drafts`, and `global_efficiency` (`emitted/draft_tokens`, or `(accepted + drafts)/draft_tokens` when `emitted_tokens` is absent), plus `by_dp.<rank>.before/after/deltas` and per-rank rates. Only `draft_tokens` and `accepted_tokens` are required counters; missing optional counters (`drafts`, `emitted_tokens`) are reported in `by_dp.<rank>.missing_optional` and do not downgrade `status`. `status` is `ok`, `partial`, `counter_regressed`, `no_activity`, or `unavailable`; absent metrics never abort the run. Optional gauges `vllm:spec_decode_draft_acceptance_rate` and `vllm:spec_decode_efficiency` are stored in the snapshots but the actual rates are always recomputed from counter deltas.
 
@@ -572,7 +609,7 @@ Speculative-decoding counters use the same delta treatment. The parser accepts `
 
 ### 17.4 Actual
 
-`actual.by_dp.<rank>` contains formal query/hit deltas, `hit_rate`, after-snapshot KV usage, and polling average/peak. `actual.global_queries`, `global_hits`, and `global_hit_rate` aggregate all DP ranks. KV values are ratios from 0 to 1 (multiply by 100 for percent display).
+`actual.by_dp.<rank>` contains formal query/hit deltas, `hit_rate`, optional `external_queries`/`external_hits`/`external_hit_rate`, after-snapshot KV usage, and polling average/peak. `actual.global_queries`, `global_hits`, and `global_hit_rate` aggregate all DP ranks (or healthy pods in multi-node mode), with optional `global_external_queries`, `global_external_hits`, and `global_external_hit_rate`. In multi-node mode, `actual.by_pod.<pod_url>` holds per-pod `engines`, `queries`, `hits`, `hit_rate`, and optional `external_*`, while `actual.skipped_pods` lists pods excluded due to fetch failure, engine mismatch, or counter regression. KV values are ratios from 0 to 1 (multiply by 100 for percent display).
 
 ### 17.5 Interpreting a result
 

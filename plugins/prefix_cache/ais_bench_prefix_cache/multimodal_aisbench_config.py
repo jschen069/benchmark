@@ -27,6 +27,7 @@ def create_aisbench_config(
     model_abbr: str = "prefix-cache-mm-vllm",
     model_attr: str = "service",
     model_max_out_len: int | None = None,
+    request_rate: float = 0,
 ) -> dict[str, Any]:
     from ais_bench.benchmark.openicl.icl_evaluator import AccEvaluator
     from ais_bench.benchmark.openicl.icl_inferencer import GenInferencer
@@ -100,6 +101,7 @@ def create_aisbench_config(
             max_out_len=actual_max_out_len,
             retry=retry,
             batch_size=batch_size,
+            request_rate=request_rate,
             generation_kwargs=actual_generation_kwargs,
         )
     ]
@@ -141,6 +143,7 @@ def build_aisbench_config(
     model_abbr: str = "prefix-cache-mm-vllm",
     model_attr: str = "service",
     model_max_out_len: int | None = None,
+    request_rate: float = 0,
 ) -> str:
     """Build a standalone MMEngine-compatible AISBench config.
 
@@ -223,6 +226,7 @@ def build_aisbench_config(
         f"        max_out_len={actual_max_out_len!r},",
         f"        retry={retry!r},",
         f"        batch_size={batch_size!r},",
+        f"        request_rate={request_rate!r},",
         f"        generation_kwargs={actual_generation_kwargs!r},",
         "    )",
         "]",

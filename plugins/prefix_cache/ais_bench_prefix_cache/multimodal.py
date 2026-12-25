@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from base64 import b64decode, b64encode
@@ -623,6 +624,7 @@ def run_multimodal_benchmark(
     model_abbr: str | None = None,
     model_attr: str = "service",
     model_max_out_len: int | None = None,
+    request_rate: float = 0,
     cache_isolation: str = "reset",
     metrics_url: str | None = None,
     dp_size: int = 1,
@@ -712,6 +714,7 @@ def run_multimodal_benchmark(
                 model_abbr=model_abbr or f"{manifest['run_id']}-vllm",
                 model_attr=model_attr,
                 model_max_out_len=model_max_out_len,
+                request_rate=request_rate,
             ),
             encoding="utf-8",
         )
@@ -736,7 +739,161 @@ def run_multimodal_benchmark(
     return results
 
 
-def report_performance(work_dir: Path | str, dataset_abbr: str | None = None) -> dict[str, Any]:
+_METRIC_NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def _parse_metric_number(value: Any) -> float | None:
+    """Extract the leading numeric value from a number or unit-suffixed metric string."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        match = _METRIC_NUMBER_RE.search(value.strip())
+        if match:
+            try:
+                return float(match.group(0))
+            except ValueError:
+                return None
+    return None
+
+
+def _extract_common_metric(common: dict[str, Any], name: str) -> float | None:
+    """Extract a metric value from flat or stage-nested AISBench common JSON."""
+    if not isinstance(common, dict) or name not in common:
+        return None
+    raw = common[name]
+    direct = _parse_metric_number(raw)
+    if direct is not None:
+        return direct
+    if isinstance(raw, dict):
+        for stage in ("stable", "total"):
+            if stage in raw:
+                parsed = _parse_metric_number(raw[stage])
+                if parsed is not None:
+                    return parsed
+        for value in raw.values():
+            parsed = _parse_metric_number(value)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _extract_perf_stat(metrics: dict[str, Any], name: str, column: str) -> float | None:
+    row = metrics.get(name)
+    if not isinstance(row, dict):
+        return None
+    return _parse_metric_number(row.get(column))
+
+
+def _compute_derived_metrics(common: dict[str, Any], npu_num: int) -> dict[str, Any]:
+    output_tp = _extract_common_metric(common, "Output Token Throughput")
+    e2e_tp = _extract_common_metric(common, "Total Token Throughput")
+    input_tp = _extract_common_metric(common, "Input Token Throughput")
+    prefill_tp = _extract_common_metric(common, "Prefill Token Throughput")
+    qps = _extract_common_metric(common, "Request Throughput")
+    return {
+        "npu_num": npu_num,
+        "output_throughput": output_tp,
+        "single_output_throughput": output_tp / npu_num if output_tp is not None else None,
+        "e2e_throughput": e2e_tp,
+        "single_e2e_throughput": e2e_tp / npu_num if e2e_tp is not None else None,
+        "input_token_throughput": input_tp,
+        "prefill_token_throughput": prefill_tp,
+        "qps": qps,
+        "qpm": qps * 60 if qps is not None else None,
+    }
+
+
+def _append_summary_csv(csv_path: Path, row: dict[str, Any]) -> Path:
+    """Atomically append one summary row to ``csv_path``, merging any new columns."""
+    target = csv_path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_cols: list[str] = []
+    existing_rows: list[dict[str, Any]] = []
+    if target.is_file():
+        with target.open(encoding="utf-8-sig", newline="") as source:
+            reader = csv.DictReader(source)
+            existing_cols = list(reader.fieldnames or ())
+            existing_rows = list(reader)
+    columns = existing_cols + [key for key in row if key not in existing_cols]
+    temp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+    try:
+        with temp.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns)
+            writer.writeheader()
+            for item in existing_rows:
+                writer.writerow(item)
+            writer.writerow(row)
+        os.replace(temp, target)
+    finally:
+        if temp.exists():
+            temp.unlink()
+    return target
+
+
+def _build_summary_csv_row(
+    *,
+    dataset_abbr: str | None,
+    metrics: dict[str, Any],
+    common: dict[str, Any],
+    derived: dict[str, Any],
+    manifest: dict[str, Any] | None,
+    analysis: dict[str, Any] | None,
+) -> dict[str, Any]:
+    effective = (manifest or {}).get("effective_config", {})
+    service = effective.get("service", {})
+    model_cfg = effective.get("aisbench", {}).get("model", {})
+    actual = (analysis or {}).get("actual") if isinstance(analysis, dict) else None
+    actual_dict = actual if isinstance(actual, dict) else {}
+    return {
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "run_id": (manifest or {}).get("run_id") or (analysis or {}).get("run_id"),
+        "model": service.get("model"),
+        "dataset_abbr": dataset_abbr,
+        "npu_num": derived["npu_num"],
+        "batch_size": model_cfg.get("batch_size"),
+        "request_rate": model_cfg.get("request_rate"),
+        "target_hit_rate": (analysis or {}).get("requested_target_hit_rate"),
+        "theoretical_hit_rate": (analysis or {}).get("theoretical_hit_rate"),
+        "actual_hit_rate": actual_dict.get("global_hit_rate"),
+        "external_hit_rate": actual_dict.get("global_external_hit_rate"),
+        "TTFT_avg": _extract_perf_stat(metrics, "TTFT", "Average"),
+        "TTFT_P90": _extract_perf_stat(metrics, "TTFT", "P90"),
+        "TPOT_avg": _extract_perf_stat(metrics, "TPOT", "Average"),
+        "TPOT_P90": _extract_perf_stat(metrics, "TPOT", "P90"),
+        "ITL_avg": _extract_perf_stat(metrics, "ITL", "Average"),
+        "ITL_P90": _extract_perf_stat(metrics, "ITL", "P90"),
+        "E2EL_avg": _extract_perf_stat(metrics, "E2EL", "Average"),
+        "E2EL_P90": _extract_perf_stat(metrics, "E2EL", "P90"),
+        "InputTokens_avg": _extract_perf_stat(metrics, "InputTokens", "Average"),
+        "OutputTokens_avg": _extract_perf_stat(metrics, "OutputTokens", "Average"),
+        "output_throughput": derived["output_throughput"],
+        "single_output_throughput": derived["single_output_throughput"],
+        "e2e_throughput": derived["e2e_throughput"],
+        "single_e2e_throughput": derived["single_e2e_throughput"],
+        "input_token_throughput": derived["input_token_throughput"],
+        "prefill_token_throughput": derived["prefill_token_throughput"],
+        "qps": derived["qps"],
+        "qpm": derived["qpm"],
+        "concurrency": _extract_common_metric(common, "Concurrency"),
+        "max_concurrency": _extract_common_metric(common, "Max Concurrency"),
+        "total_requests": _extract_common_metric(common, "Total Requests"),
+        "benchmark_duration": _extract_common_metric(common, "Benchmark Duration"),
+    }
+
+
+def report_performance(
+    work_dir: Path | str,
+    dataset_abbr: str | None = None,
+    *,
+    npu_num: int | None = None,
+    analysis_path: Path | str | None = None,
+    manifest: dict[str, Any] | None = None,
+    append_csv: Path | str | None = None,
+) -> dict[str, Any]:
+    if npu_num is not None and (isinstance(npu_num, bool) or not isinstance(npu_num, int) or npu_num < 1):
+        raise PrefixCacheError("npu_num must be a positive integer")
     root = Path(work_dir).resolve()
     pattern = f"{dataset_abbr}.csv" if dataset_abbr else "*.csv"
     candidates = [path for path in root.rglob(pattern) if "performances" in path.parts]
@@ -761,9 +918,35 @@ def report_performance(work_dir: Path | str, dataset_abbr: str | None = None) ->
         )
     common_path = csv_path.with_suffix(".json")
     common = json.loads(common_path.read_text(encoding="utf-8")) if common_path.is_file() else {}
-    return {
+    result: dict[str, Any] = {
         "csv": str(csv_path),
         "json": str(common_path) if common_path.is_file() else None,
         "metrics": metrics,
         "common": common,
     }
+    derived: dict[str, Any] | None = None
+    if npu_num is not None or append_csv is not None:
+        cards = npu_num if npu_num is not None else 1
+        derived = _compute_derived_metrics(common, cards)
+        if npu_num is not None:
+            result["derived"] = derived
+    if append_csv is not None and derived is not None:
+        analysis_data: dict[str, Any] | None = None
+        if analysis_path is not None:
+            ap = Path(analysis_path)
+            if ap.is_file():
+                try:
+                    analysis_data = json.loads(ap.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    analysis_data = None
+        summary_row = _build_summary_csv_row(
+            dataset_abbr=dataset_abbr,
+            metrics=metrics,
+            common=common,
+            derived=derived,
+            manifest=manifest,
+            analysis=analysis_data,
+        )
+        saved_path = _append_summary_csv(Path(append_csv), summary_row)
+        result["summary_csv"] = str(saved_path)
+    return result

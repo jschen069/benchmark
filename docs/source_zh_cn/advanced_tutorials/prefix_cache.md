@@ -47,7 +47,7 @@ flowchart LR
 3. **与目标 vLLM 服务一致的 tokenizer**。tokenizer 不一致会造成 token 长度、Block 边界和理论命中率偏差。
 4. **JSONL / Parquet 语料**。`corpus.path` 支持 JSONL（每个非空行必须是 JSON 对象）和 Parquet（按 `corpus.field` 列流式读取，行号从 0 开始），字段默认是 GSM8K 数据集中的`question`。该字段支持字符串、字符串列表或 `[{role, content}]` 消息列表；消息按 `role: content` 用空行拼接，再做空白折叠。Parquet 单元格若是 JSON 编码的消息数组/对象（MRCR 的 `prompt` 即如此），会自动解码。
 5. **正确的 Prefix Cache Block 大小**。`tokenizer.block_size` 必须与目标服务实际值一致。
-6. **在线** **`run`** **所需服务能力**：`/v1/completions`、`/metrics`、可选 `/reset_prefix_cache`；多 DP 时还需支持 `X-data-parallel-rank` 定向路由和带 `engine` 标签的分 DP 指标。
+6. **在线** **`run`** **所需服务能力**：默认 `/v1/completions`（设置 `aisbench.model.api_type="chat"` 或 `--mode mm` 时使用 `/v1/chat/completions`）；单入口 `/metrics` 或多节点/PD 分离场景的 `service.metrics_urls`；可选 `/reset_prefix_cache`（不支持时可通过 `service.cache_isolation="auto"` 自动切换 `cache_salt` 或 `block0_reroll`）；多 DP 时还需支持 `X-data-parallel-rank` 定向路由和带 `engine` 标签的分 DP 指标。
 
 ***
 
@@ -290,32 +290,36 @@ ais-bench-prefix-cache validate --manifest \
 ```shell
 ais-bench-prefix-cache run --scenario ./scenario.json
 ais-bench-prefix-cache run --scenario ./scenario.json --config ./my_prefix_cache_perf.py
+ais-bench-prefix-cache run --scenario ./scenario.json --repeat 3 --npu-num 8 --append-csv ./summary.csv
 ```
 
 - `--scenario`：提供数据构造、服务、验证和 AISBench 参数。
 - `--config`：可选，仅 text 模式支持，临时覆盖本次运行使用的 AISBench Python 配置模板，不修改 Scenario。
+- `--repeat`：可选，默认 `1`（必须为正整数）。单命令连续执行多轮压测（同时支持 text 与 mm 模式）；text 模式下配合 `--append-csv` 会逐轮追加汇总行。
+- `--npu-num`：可选（必须为正整数）。仅在需要计算单卡吞吐（`single_output_throughput` / `single_e2e_throughput`）和 QPS/QPM 等衍生指标时指定；`report --manifest <manifest路径>` 同样支持 `--npu-num` 与 `--append-csv`。
+- `--append-csv`：可选。把本轮性能与命中率关键指标原子追加/合并到指定汇总 CSV 文件；`report` 子命令同样支持该参数。
 
 `run` 执行前需要已有匹配的 `prepared` Manifest（即先执行 `prepare`），执行时自动识别 text/mm 模式并复用同时间戳产物。完整流程为：
 
 1. 校验本时间戳的产物；
-2. 逐 DP 探活，多 DP 请求使用 `X-data-parallel-rank` 定向路由；
-3. reset Prefix Cache；未配置 `reset_url` 或 reset 失败时，只有 `service.assume_empty_cache=true` 才会告警后继续；
+2. 逐 DP 探活，多 DP 请求使用 `X-data-parallel-rank` 定向路由（`aisbench.model.api_type="chat"` 时自动使用 `/v1/chat/completions`）；
+3. 按 `service.cache_isolation` 执行跨轮缓存隔离（默认 `"reset"`；也支持 `"auto"` / `"cache_salt"` / `"block0_reroll"` / `"none"`）。`"reset"` 模式下未配置 `reset_url` 或 reset 失败时，只有 `service.assume_empty_cache=true` 才会告警后继续；
 4. warmup 模式按 Manifest 的 `warmup.plan` 逐 `Prefix Group × DP rank` 定向预热；
 5. 采集 baseline，将 Scenario 中的 AISBench 配置渲染为临时 Python 配置并以 `perf` 模式启动 AISBench 正式请求；期间按 `service.poll_interval_seconds` 周期采样 KV Cache 用量（设为 `0` 可关闭）；
-6. 采集 after，以 `after - baseline` 计算每 DP 和全局实际命中率，并把 `runtime`、`actual`、理论/实际差值和告警写回 analysis。
+6. 采集 after，以 `after - baseline` 计算每 DP（或多节点每 Pod/每 engine）和全局实际命中率，并把 `runtime`、`actual`、理论/实际差值和告警写回 analysis。
 
 产物包括：
 
 - `log/<run_id>_<时间戳>.run.log`：插件阶段日志，不回显到终端；
-- `result/<run_id>_<时间戳>.analysis.json`：追加 `runtime`、`actual` 和偏差字段，`status="complete"`；
+- `result/<run_id>_<时间戳>.analysis.json`：追加 `runtime`、`actual` 和偏差字段，`status="complete"`；多节点/PD 分离模式下同时保存 `actual.by_pod`（单 Pod 与单 engine 增量/命中率）和 `actual.skipped_pods`（故障或计数回退被跳过的节点）；
 - AISBench 子进程结果：默认写入 `aisbench.work_dir`（`./outputs/default`），TTFT/TPOT/ITL 等性能汇总位于 `performances/<model-abbr>/`，可用 `ais-bench-prefix-cache report --manifest <manifest路径>` 查看；
-- stdout：先打印 AISBench 风格的结果标题，再以 `Prefix Cache Metric | Value` 两列表格展示总体目标命中率、总体理论命中率、总体实际命中率、理论与实际偏差、理论与目标偏差，最后输出完整 analysis 路径。
+- stdout：先打印 AISBench 风格的结果标题；多节点/PD 分离模式（配置 `service.metrics_urls`）下会**先打印逐 Pod 明细表**（`Pod | Queries | Hits | Hit Rate`，暴露外置缓存指标时追加 `Ext. Hit Rate` 列），若存在被跳过的节点则紧接输出 `[WARNING] Skipped pods (...)` 告警；最后再打印 `Prefix Cache Metric | Value` 总体汇总表（总体目标命中率、总体理论命中率、按健康 Pod **token 加权聚合的**总体实际命中率、可选 `Overall External Hit Rate`、理论与实际偏差、理论与目标偏差）以及完整 analysis 文件路径。单机模式下输出保持不变。
 
 补充说明：
 
 - 正式请求默认使用 vLLM SSE 流式响应（`aisbench.model.stream=true`），生成 TTFT、TPOT、ITL、E2EL 与吞吐量指标；设为 `false` 后仍可统计 Prefix Cache 命中率，但不能生成完整 TTFT、TPOT 和 ITL。
 - 插件 warmup 与 AISBench 自带的 `--num-warmups` 是两套独立机制。若要求 baseline 后只包含正式请求，应在 Scenario 中设置 `"extra_args": {"--num-warmups": 0}`（示例 Scenario 已默认配置）。
-- 多 DP 使用同一个 HTTP 入口，要求服务支持 `X-data-parallel-rank` 定向路由及带 `engine` 标签的分 DP Prometheus 指标。
+- 单入口多 DP 要求服务支持 `X-data-parallel-rank` 定向路由及带 `engine` 标签的分 DP Prometheus 指标；多节点 / PD 分离部署的配置方式见下文[「多节点 / PD 分离与 DP 配置说明」](#多节点--pd-分离与-dp-配置说明)。
 
 ### `analyze`：使用 Prometheus 快照离线复算
 
@@ -422,14 +426,16 @@ jq -r '.runtime.metrics_after.raw_prometheus' "$ANALYSIS" > after.prom
 | `prefix_cache.groups.overrides.group-N.output_length`    | 指定 Group 的输出长度规则，例 `{"mode": "fixed", "value": 64}`；数量必须等于该组实际请求数。                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `prefix_cache.groups.overrides.group-N.corpus_selection` | 指定 Group 的语料选择规则，例 `{"mode": "indices", "values": [0, 1, 2]}`。                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `prefix_cache.order`                                     | 正式请求排列规则，默认 `{"strategy": "interleave"}`；理论命中率始终按最终发送顺序重新模拟。                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `prefix_cache.order.strategy`                            | 排列策略：`sequential`（保持生成顺序）、`within_group_shuffle`（每个 Group 内确定性打乱）、`interleave`（不同 Group 按轮次交错）、`global_shuffle`（全局确定性打乱）、`input_len_asc`（每个 Group 内按输入长度从短到长排序，再按组轮转交错，例 `{"strategy": "input_len_asc"}`）。要模拟“无预热、短请求到长请求逐步建立 Cache”，使用 `cold` + `input_len_asc`。                                                                                                                                                                                                                     |
+| `prefix_cache.order.strategy`                            | 排列策略：`sequential`（保持生成顺序）、`within_group_shuffle`（每个 Group 内确定性打乱）、`interleave`（不同 Group 按轮次交错）、`global_shuffle`（全局确定性打乱）、`input_len_asc`（每个 Group 内按输入长度从短到长排序，再按组轮转交错，例 `{"strategy": "input_len_asc"}`）、`palindrome`（回文/交替逆序：按组交错排布时偶数轮逆序、奇数轮正序，模拟往返热点与缓存淘汰压测）。要模拟“无预热、短请求到长请求逐步建立 Cache”，使用 `cold` + `input_len_asc`。                                                                                                                                                                                                                     |
 | `service`                                                | 在线推理服务与指标采集配置。                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `service.inference_url`                                  | vLLM 推理接口地址，例 `"http://127.0.0.1:8000/v1/completions"`；`--mode text` 使用 Completions 接口，`--mode mm` 必须改为 Chat Completions（例 `http://127.0.0.1:8000/v1/chat/completions`）。                                                                                                                                                                                                                                                                                                              |
-| `service.metrics_url`                                    | Prometheus 指标接口地址，例 `"http://127.0.0.1:8000/metrics"`。                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `service.inference_url`                                  | vLLM 推理接口地址，例 `"http://127.0.0.1:8000/v1/completions"`；`--mode text` 在 `api_type="completions"`（默认）下使用 Completions 接口，在 `api_type="chat"` 下使用 Chat Completions 接口；`--mode mm` 必须使用 Chat Completions（例 `http://127.0.0.1:8000/v1/chat/completions`）。                                                                                                                                                                                                                                                                                                              |
+| `service.metrics_url`                                    | 单入口 Prometheus 指标接口地址，例 `"http://127.0.0.1:8000/metrics"`。                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `service.metrics_urls`                                   | 多节点 / PD 分离并发抓取的 Prometheus `/metrics` 地址列表，默认 `[]`。每项支持完整 URL（如 `"http://10.0.0.1:8000/metrics"`）或简写 `ip:port`、`[ipv6]:port`、`ipv6:port`（自动补全为 `http://.../metrics`）。非空时优先于 `metrics_url`，并发抓取并容错聚合全局命中率，单 Pod 明细写入 `actual.by_pod`。                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `service.reset_url`                                      | Prefix Cache 重置接口地址，例 `"http://127.0.0.1:8000/reset_prefix_cache"`；为空或失败时仅在 `assume_empty_cache=true` 时继续。                                                                                                                                                                                                                                                                                                                                                                            |
-| `service.model`                                          | 请求体中的服务模型名，例 `"model-name"`。                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `service.dp_size`                                        | 单实例内部 DP rank 数量，默认 `2`；离线用于 cold 路由/warmup 计划，在线用于逐 DP 探活和指标校验。                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `service.model`                                          | 请求体中的服务模型名，例 `"model-name"`。当 `/metrics` 样本带有 `model_name` 标签时，同时用于精确过滤目标模型的指标（避免多模型串扰）。                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `service.dp_size`                                        | 单入口内部可定向路由的 DP rank 数量，默认 `2`；离线用于 cold 路由/warmup 计划，在线用于逐 DP 探活和指标校验。多节点 / PD 分离场景的取值原则见下文[「多节点 / PD 分离与 DP 配置说明」](#多节点--pd-分离与-dp-配置说明)。                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `service.assume_empty_cache`                             | 无重置接口时是否假定缓存为空，默认 `false`；启用后记录 `ASSUME_EMPTY_CACHE`。                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `service.cache_isolation`                                | 跨轮缓存隔离策略，默认 `"reset"`；可选 `"reset"`（调用 `reset_url`）、`"auto"`（探测 `cache_salt`，不支持时回退到 `block0_reroll`）、`"cache_salt"`（强制使用 `cache_salt`）、`"block0_reroll"`（每轮重掷 Block0 绕过旧缓存）、`"none"`（关闭隔离并告警）。                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `service.engine_label_map`                               | Prometheus `engine` 标签到 DP rank 的显式映射，默认 `{}`；未配置时尝试解析标签尾部数字。                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `service.timeout_seconds`                                | 探活、预热和指标请求超时秒数，默认 `30`。                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `service.api_key`                                        | 推理服务 Bearer Token，默认 `""`；不会明文落盘。                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -441,6 +447,7 @@ jq -r '.runtime.metrics_after.raw_prometheus' "$ANALYSIS" > after.prom
 | `aisbench.config`                                        | AISBench Python 配置模板路径，例 `"./plugins/prefix_cache/config_examples/prefix_cache_perf.py"`；可用 CLI `--config` 临时覆盖。                                                                                                                                                                                                                                                                                                                                                                      |
 | `aisbench.work_dir`                                      | AISBench 结果基础目录，例 `"./outputs/default"`；相对 Scenario 所在目录解析，AISBench 会在其下追加执行时间戳。                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `aisbench.extra_args`                                    | 附加 CLI 参数键值对象，例 `{"--num-warmups": 0}`（展开为 `--num-warmups 0`）；标量展开为一个值、数组展开为同一参数的多个值，布尔 `true` 只输出参数名、`false` 不输出。                                                                                                                                                                                                                                                                                                                                                                    |
+| `aisbench.steady_state`                                  | 布尔值，默认 `false`；`true` 时选用 `StablePerfMetricCalculator`（稳态统计，CSV Stage=`stable`），`false` 时选用默认 `DefaultPerfMetricCalculator`（CSV Stage=`total`）。                                                                                                                                                                                                                                                                                                                                                                    |
 | `aisbench.dataset`                                       | Dataset reader 和 Prompt 映射配置；为保证理论 token 与实际 prompt 一致，`input_columns`、`output_column`、`prompt_template` 三个数据契约字段必须保持示例值，`abbr` / `pred_role` 可改。                                                                                                                                                                                                                                                                                                                                     |
 | `aisbench.dataset.abbr`                                  | Dataset 展示简称，默认 `null`（使用带时间戳的 `run_id`）。                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `aisbench.dataset.input_columns`                         | Dataset reader 的输入列，默认 `["question", "max_out_len"]`；当前必须保持该值。                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -454,7 +461,47 @@ jq -r '.runtime.metrics_after.raw_prometheus' "$ANALYSIS" > after.prom
 | `aisbench.model.max_out_len`                             | Model 层的兜底最大输出长度，默认 `1`；正式请求优先使用 full.jsonl 中每行的 `max_tokens`。                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `aisbench.model.retry`                                   | API 请求失败重试次数，默认 `2`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `aisbench.model.batch_size`                              | AISBench API 最大并发基值，默认 `1`。                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `aisbench.model.request_rate`                            | 请求发送速率上限（req/s），默认 `0`（不限速），合法范围 `[0, 64000]`；同时支持纯文本与多模态模式，并使 `aisbench.extra_args` 中的 `--request-rate` 覆盖生效。                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `aisbench.model.api_type`                                | 纯文本推理接口类型，默认 `"completions"`，可选 `"completions"` 或 `"chat"`；设为 `"chat"` 时切换至 `VLLMPrefixCacheChatAPI`（支持 `X-data-parallel-rank` 路由及 precheck/warmup/cache_salt 自动切 Chat 请求格式），需与 `service.inference_url` 路径一致。                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `aisbench.model.enable_thinking`                         | 是否启用思考模式，默认 `false`；设为 `true` 时自动向 `generation_kwargs.chat_template_kwargs` 合并 `enable_thinking: true`，纯文本模式下要求 `api_type="chat"`。                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `aisbench.model.generation_kwargs`                       | 透传给 vLLM 的生成参数，例 `{"temperature": 0, "ignore_eos": true}`。                                                                                                                                                                                                                                                                                                                                                                                                                            |
+
+### 多节点 / PD 分离与 DP 配置说明
+
+多机部署时，请根据前端入口是否支持 `X-data-parallel-rank` 跨节点定向路由来设置 `service.dp_size` 和 `service.metrics_urls`：
+
+1. **统一网关支持 `X-data-parallel-rank` 跨节点路由**（例如 2 节点 × 每节点 2 DP = 共 4 个可路由 DP rank）：
+   - `service.inference_url`：填写统一入口 URL；
+   - `service.dp_size`：填写总可路由 DP 数（如 `4`）；
+   - `service.metrics_urls`：填写全部节点/Pod 的 `/metrics` 地址（支持 `ip:port` 简写）。
+2. **PD 分离 / 无 DP Header 定向路由的负载均衡代理**（前端 Proxy 自行调度到多个 Prefill Pod）：
+   - `service.inference_url`：填写 Proxy 统一入口 URL；
+   - `service.dp_size`：**建议设为 `1`**，避免 precheck/warmup/cold 发送网关不识别的 `X-data-parallel-rank` 请求头；
+   - `service.metrics_urls`：填写全部 Prefill（或 P+D）Pod 的 `/metrics` 地址。多 Pod 抓取使用 `parse_pod_metrics()` 自动识别每个 Pod 内部的全部 `engine`，不强制校验 `0..dp_size-1`；
+   - `service.cache_isolation`：建议设为 `"auto"`（探测 `cache_salt`，不支持时回退到 `block0_reroll`），或在外部完成全局重置后设 `assume_empty_cache: true`，避免单点 `reset_url` 无法清空所有 Prefill Pod 的缓存。
+
+PD 分离 / 多节点示例（仅展示 `service` 段）：
+
+```json
+{
+  "service": {
+    "inference_url": "http://10.0.0.10:8000/v1/completions",
+    "metrics_url": "http://10.0.0.11:8000/metrics",
+    "metrics_urls": [
+      "10.0.0.11:8000",
+      "10.0.0.12:8000",
+      "[fd00::13]:8000"
+    ],
+    "reset_url": null,
+    "model": "deepseek-v4",
+    "dp_size": 1,
+    "cache_isolation": "auto",
+    "assume_empty_cache": false
+  }
+}
+```
+
+> 配置 `service.metrics_urls` 后，CLI 会**先打印逐 Pod 明细表**（及可选 `Skipped pods` 告警），再打印所有健康 Pod **按 token 加权聚合后的全局汇总表**（`Overall Actual Hit Rate` 及可选 `Overall External Hit Rate`）；单 engine 级明细仍保存在 `analysis.json` 的 `actual.by_pod` 中。
 
 ***
 
@@ -568,8 +615,8 @@ outputs/gsm8k-prefix-cache-60_20260825_123456/
 | `validation`                           | 可达性、状态和告警策略。                                           |
 | `theory`                               | 理论 token、Group 和 DP 统计。                                |
 | `warnings`                             | 本次产生的告警列表。                                             |
-| `runtime`                              | baseline/after 快照、KV 采样等运行期信息；由 run/analyze 追加。        |
-| `actual`                               | 指标差分得到的实际命中统计；由 run/analyze 追加。                        |
+| `runtime`                              | baseline/after 快照（多 Pod 时含 `by_pod` 与 `failed_pods`）、`cache_isolation`、KV 采样等运行期信息；由 run/analyze 追加。 |
+| `actual`                               | 指标差分得到的实际命中统计（含可选 `global_external_hit_rate` 及多 Pod `by_pod` / `skipped_pods`）；由 run/analyze 追加。 |
 | `theory_actual_difference_pp`          | 实际值与理论值的绝对百分点差。                                        |
 | `theory_actual_signed_difference_pp`   | 实际值减理论值的带符号百分点差。                                       |
 | `theory_actual_absolute_difference_pp` | 实际值与理论值的绝对百分点差。                                        |
@@ -615,6 +662,8 @@ ais-bench-prefix-cache run --scenario ./scenario.json
 | `TARGET_UNREACHABLE` | 请求目标不在 `[reachable_min, reachable_max]` 内。     |
 | `TARGET_DEVIATION`   | 理论值与请求目标的绝对差超过 `validation.target_warning_pp`。 |
 | `ACTUAL_DEVIATION`   | 实际值与理论值的绝对差超过 `validation.actual_warning_pp`。  |
+| `CACHE_ISOLATION_NONE` | `service.cache_isolation="none"`，已显式关闭跨轮缓存隔离。 |
+| `CACHE_ISOLATION_FALLBACK` | `service.cache_isolation="auto"` 探测到服务不支持 `cache_salt`，已自动回退到 `block0_reroll`。 |
 
 这些告警只把 `analysis.json` 的展示状态改为 `PASS_WITH_WARNING`，不改变成功退出码。配置错误、产物损坏、服务能力不足或 AISBench 执行失败才会返回非零退出码。
 

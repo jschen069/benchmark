@@ -518,6 +518,15 @@ def order_indices(group_ids: Sequence[str], strategy: str, seed: int, input_leng
             result.extend(buckets[group])
         logger.info("[gen] order_indices strategy=within_group_shuffle result_preview=%s (first 5)", result[:5])
         return result
+    if strategy == "palindrome":
+        result = []
+        for round_index, row in enumerate(itertools.zip_longest(*(buckets[group] for group in sorted(buckets)))):
+            block = [index for index in row if index is not None]
+            if round_index % 2 == 0:
+                block.reverse()
+            result.extend(block)
+        logger.info("[gen] order_indices strategy=palindrome result_preview=%s (first 5)", result[:5])
+        return result
     # interleave：用 zip_longest 把各组的请求轮流取出，实现交错。
     result = []
     for row in itertools.zip_longest(*(buckets[group] for group in sorted(buckets))):

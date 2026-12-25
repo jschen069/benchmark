@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from decimal import Decimal, InvalidOperation
+from typing import Any, Sequence
 
 from .errors import RuntimeCapabilityError
 
@@ -17,6 +18,8 @@ class RankMetrics:
     queries: int        # 前缀查询次数
     hits: int           # 前缀命中次数
     kv_cache_usage: float | None = None  # 显存占用百分比（可选）
+    external_queries: int | None = None  # 外置/分层缓存查询次数（可选）
+    external_hits: int | None = None     # 外置/分层缓存命中次数（可选）
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,8 @@ class MetricSnapshot:
     raw_text: str = ""             # 原始 Prometheus 文本
     spec_decode: SpecDecodeSnapshot | None = None
     spec_decode_error: str | None = None
+    by_pod: dict[str, dict[int, RankMetrics]] | None = None
+    failed_pods: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,11 @@ class ActualMetrics:
     global_queries: int
     global_hits: int
     global_hit_rate: float | None
+    global_external_queries: int | None = None
+    global_external_hits: int | None = None
+    global_external_hit_rate: float | None = None
+    by_pod: dict[str, dict[str, Any]] | None = None
+    skipped_pods: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,8 +80,11 @@ _LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"])*)"')
 _ALIASES = {
     "queries": ("vllm:prefix_cache_queries", "vllm:prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries", "vllm:gpu_prefix_cache_queries_total"),
     "hits": ("vllm:prefix_cache_hits", "vllm:prefix_cache_hits_total", "vllm:gpu_prefix_cache_hits", "vllm:gpu_prefix_cache_hits_total"),
+    "external_queries": ("vllm:external_prefix_cache_queries", "vllm:external_prefix_cache_queries_total"),
+    "external_hits": ("vllm:external_prefix_cache_hits", "vllm:external_prefix_cache_hits_total"),
     "kv": ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"),
 }
+_COUNTER_LOGICAL_NAMES = ("queries", "hits", "external_queries", "external_hits")
 # vLLM 投机推理（speculative decoding）指标别名。Counter 在不同版本中可能带
 # `_total` 后缀，也可能不带；按优先级取第一个出现的。
 _SPEC_ALIASES = {
@@ -103,10 +116,72 @@ def _rank(labels: dict[str, str], dp_size: int, mapping: dict[str, int]) -> int:
     return int(match.group(1))
 
 
+def _parse_counter_int(raw_value: str) -> int:
+    """Parse a Prometheus counter as an exact nonnegative integer via Decimal."""
+    try:
+        number = Decimal(raw_value)
+    except InvalidOperation as exc:
+        raise RuntimeCapabilityError(f"metric counter is not numeric: {raw_value!r}") from exc
+    if not number.is_finite() or number < 0 or number != number.to_integral_value():
+        raise RuntimeCapabilityError(f"metric counter must be a finite nonnegative integer: {raw_value!r}")
+    return int(number)
+
+
+def _extract_prometheus_samples(text: str) -> dict[str, list[tuple[dict[str, str], str]]]:
+    """Parse Prometheus exposition lines into {metric_name: [(labels, raw_value), ...]}."""
+    samples: dict[str, list[tuple[dict[str, str], str]]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _SAMPLE.match(line)
+        if not match:
+            continue
+        name, label_text, value = match.groups()
+        labels = {
+            key: re.sub(r'\\([\\n"])', lambda item: "\n" if item[1] == "n" else item[1], val)
+            for key, val in _LABEL.findall(label_text or "")
+        }
+        samples.setdefault(name, []).append((labels, value))
+    return samples
+
+
+def _filter_samples_by_model(
+    samples: dict[str, list[tuple[dict[str, str], str]]],
+    selected_names: Sequence[str],
+    model_name: str | None,
+) -> tuple[str | None, bool]:
+    """Resolve whether samples must be filtered to a specific ``model_name`` label."""
+    models_present = {
+        labels["model_name"]
+        for name in selected_names
+        for labels, _ in samples.get(name, ())
+        if labels.get("model_name")
+    }
+    if model_name is not None and model_name != "":
+        if models_present:
+            if model_name not in models_present:
+                raise RuntimeCapabilityError(
+                    f"missing metrics for model_name {model_name!r}; found models: {', '.join(sorted(models_present))}"
+                )
+            return model_name, True
+        return None, False
+    if len(models_present) > 1:
+        raise RuntimeCapabilityError(
+            f"multiple models found in metrics ({', '.join(sorted(models_present))}); explicit model_name is required"
+        )
+    if len(models_present) == 1:
+        return next(iter(models_present)), True
+    return None, False
+
+
 def _parse_spec_decode(
-    samples: dict[str, list[tuple[dict[str, str], float]]],
-    dp_size: int,
+    samples: dict[str, list[tuple[dict[str, str], str]]],
+    dp_size: int | None,
     mapping: dict[str, int],
+    *,
+    selected_model: str | None = None,
+    filter_model: bool = False,
 ) -> tuple[SpecDecodeSnapshot | None, str | None]:
     """解析投机推理指标；单个坏样本跳过并报告，不丢弃其他 rank。"""
     selected = {
@@ -119,10 +194,13 @@ def _parse_spec_decode(
     errors: list[str] = []
     by_rank: dict[int, dict[str, float]] = {}
     for logical, name in selected.items():
-        for labels, value in samples[name]:
+        for labels, raw_value in samples[name]:
+            if filter_model and labels.get("model_name") and labels.get("model_name") != selected_model:
+                continue
+            value = float(raw_value)
             try:
-                rank = _rank(labels, dp_size, mapping)
-                if rank < 0 or rank >= dp_size:
+                rank = _rank(labels, 1 if dp_size is None else dp_size, mapping)
+                if rank < 0 or (dp_size is not None and rank >= dp_size):
                     raise RuntimeCapabilityError(f"metric contains out-of-range DP rank {rank}")
             except RuntimeCapabilityError as exc:
                 logger.warning("[metrics] speculative metric sample skipped: %s", exc)
@@ -151,32 +229,7 @@ def _parse_spec_decode(
     return SpecDecodeSnapshot(by_rank, selected), "; ".join(errors) or None
 
 
-def parse_metrics(text: str, dp_size: int, engine_label_map: dict[str, int] | None = None) -> MetricSnapshot:
-    """解析 vLLM 的 Prometheus 指标文本为 MetricSnapshot。
-
-    逐行提取样本并按指标名聚合；为每个 DP rank 校验 queries/hits 是否齐全，
-    并检查计数自洽（hits <= queries）。
-    """
-    mapping = engine_label_map or {}
-    logger.info(
-        "[metrics] parse_metrics start text_bytes=%d text_lines=%d dp_size=%d engine_label_map=%s",
-        len(text.encode("utf-8")),
-        len(text.splitlines()),
-        dp_size,
-        mapping,
-    )
-    samples: dict[str, list[tuple[dict[str, str], float]]] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = _SAMPLE.match(line)
-        if not match:
-            continue
-        name, label_text, value = match.groups()
-        labels = {key: bytes(val, "utf-8").decode("unicode_escape") for key, val in _LABEL.findall(label_text or "")}
-        samples.setdefault(name, []).append((labels, float(value)))
-    # 把逻辑名（queries/hits/kv）映射到实际出现的指标名。
+def _select_prefix_metric_names(samples: dict[str, list[tuple[dict[str, str], str]]]) -> dict[str, str]:
     selected: dict[str, str] = {}
     for logical, aliases in _ALIASES.items():
         selected_name = next((name for name in aliases if name in samples), None)
@@ -184,31 +237,79 @@ def parse_metrics(text: str, dp_size: int, engine_label_map: dict[str, int] | No
             raise RuntimeCapabilityError(f"missing vLLM Prefix Cache {logical} metric")
         if selected_name:
             selected[logical] = selected_name
+    return selected
+
+
+def _build_rank_metrics(rank: int, row: dict[str, int | float]) -> RankMetrics:
+    if "queries" not in row or "hits" not in row:
+        raise RuntimeCapabilityError(f"incomplete Prefix Cache metrics for DP rank {rank}")
+    queries, hits = int(row["queries"]), int(row["hits"])
+    if hits > queries:
+        raise RuntimeCapabilityError(f"Prefix Cache hits exceed queries for DP rank {rank}")
+    ext_queries = int(row["external_queries"]) if "external_queries" in row else None
+    ext_hits = int(row["external_hits"]) if "external_hits" in row else None
+    if ext_queries is not None and ext_hits is not None and ext_hits > ext_queries:
+        raise RuntimeCapabilityError(f"External Prefix Cache hits exceed queries for DP rank {rank}")
+    kv = row.get("kv")
+    return RankMetrics(
+        queries,
+        hits,
+        float(kv) if kv is not None else None,
+        external_queries=ext_queries,
+        external_hits=ext_hits,
+    )
+
+
+def parse_metrics(
+    text: str,
+    dp_size: int,
+    engine_label_map: dict[str, int] | None = None,
+    *,
+    model_name: str | None = None,
+) -> MetricSnapshot:
+    """解析 vLLM 的 Prometheus 指标文本为 MetricSnapshot。
+
+    逐行提取样本并按指标名聚合；支持可选 model_name 精确过滤、Decimal 计数器精度、
+    可选 external_prefix_cache 指标，并为每个 DP rank 校验 queries/hits 是否齐全及自洽。
+    """
+    mapping = engine_label_map or {}
+    logger.info(
+        "[metrics] parse_metrics start text_bytes=%d text_lines=%d dp_size=%d engine_label_map=%s model_name=%s",
+        len(text.encode("utf-8")),
+        len(text.splitlines()),
+        dp_size,
+        mapping,
+        model_name,
+    )
+    samples = _extract_prometheus_samples(text)
+    selected = _select_prefix_metric_names(samples)
     logger.info("[metrics] parse_metrics selected_metric_names=%s", selected)
+    selected_model, filter_model = _filter_samples_by_model(
+        samples, list(selected.values()), model_name,
+    )
     # 按 rank 聚合各逻辑指标的取值。
-    values: dict[int, dict[str, float]] = {}
+    values: dict[int, dict[str, int | float]] = {}
     for logical, name in selected.items():
-        for labels, value in samples[name]:
+        for labels, raw_value in samples[name]:
+            if filter_model and labels.get("model_name") != selected_model:
+                continue
             rank = _rank(labels, dp_size, mapping)
             if rank < 0 or rank >= dp_size:
                 raise RuntimeCapabilityError(f"metric contains out-of-range DP rank {rank}")
             rank_values = values.setdefault(rank, {})
             if logical in rank_values:
                 raise RuntimeCapabilityError(f"duplicate {logical} metric for DP rank {rank}")
-            rank_values[logical] = value
+            if logical in _COUNTER_LOGICAL_NAMES:
+                rank_values[logical] = _parse_counter_int(raw_value)
+            else:
+                rank_values[logical] = float(raw_value)
     missing = sorted(set(range(dp_size)) - set(values))
     if missing:
         raise RuntimeCapabilityError(f"missing DP ranks: {', '.join(map(str, missing))}")
-    by_rank = {}
-    for rank in range(dp_size):
-        row = values[rank]
-        if "queries" not in row or "hits" not in row:
-            raise RuntimeCapabilityError(f"incomplete Prefix Cache metrics for DP rank {rank}")
-        queries, hits = int(row["queries"]), int(row["hits"])
-        if hits > queries:
-            raise RuntimeCapabilityError(f"Prefix Cache hits exceed queries for DP rank {rank}")
-        by_rank[rank] = RankMetrics(queries, hits, row.get("kv"))
-    spec_decode, spec_decode_error = _parse_spec_decode(samples, dp_size, mapping)
+    by_rank = {rank: _build_rank_metrics(rank, values[rank]) for rank in range(dp_size)}
+    spec_decode, spec_decode_error = _parse_spec_decode(
+        samples, dp_size, mapping, selected_model=selected_model, filter_model=filter_model,
+    )
     logger.info(
         "[metrics] parse_metrics complete by_dp=%s spec_decode=%s",
         {
@@ -216,6 +317,8 @@ def parse_metrics(text: str, dp_size: int, engine_label_map: dict[str, int] | No
                 "queries": row.queries,
                 "hits": row.hits,
                 "kv_cache_usage": row.kv_cache_usage,
+                "external_queries": row.external_queries,
+                "external_hits": row.external_hits,
             }
             for rank, row in by_rank.items()
         },
@@ -224,8 +327,204 @@ def parse_metrics(text: str, dp_size: int, engine_label_map: dict[str, int] | No
     return MetricSnapshot(by_rank, selected, text, spec_decode, spec_decode_error)
 
 
+def parse_pod_metrics(
+    text: str,
+    *,
+    engine_label_map: dict[str, int] | None = None,
+    model_name: str | None = None,
+) -> MetricSnapshot:
+    """Parse one pod's Prometheus /metrics without assuming a fixed range(dp_size)."""
+    mapping = engine_label_map or {}
+    samples = _extract_prometheus_samples(text)
+    selected = _select_prefix_metric_names(samples)
+    selected_model, filter_model = _filter_samples_by_model(
+        samples, list(selected.values()), model_name,
+    )
+    values: dict[int, dict[str, int | float]] = {}
+    for logical, name in selected.items():
+        for labels, raw_value in samples[name]:
+            if filter_model and labels.get("model_name") != selected_model:
+                continue
+            rank = _rank(labels, 1, mapping)
+            if rank < 0:
+                raise RuntimeCapabilityError(f"metric contains out-of-range DP rank {rank}")
+            rank_values = values.setdefault(rank, {})
+            if logical in rank_values:
+                raise RuntimeCapabilityError(f"duplicate {logical} metric for DP rank {rank}")
+            if logical in _COUNTER_LOGICAL_NAMES:
+                rank_values[logical] = _parse_counter_int(raw_value)
+            else:
+                rank_values[logical] = float(raw_value)
+    if not values:
+        raise RuntimeCapabilityError("no valid Prefix Cache metrics found for pod")
+    by_rank = {rank: _build_rank_metrics(rank, values[rank]) for rank in sorted(values)}
+    spec_decode, spec_decode_error = _parse_spec_decode(
+        samples, None, mapping, selected_model=selected_model, filter_model=filter_model,
+    )
+    return MetricSnapshot(by_rank, selected, text, spec_decode, spec_decode_error)
+
+
+def merge_pod_snapshots(
+    pod_snapshots: dict[str, MetricSnapshot],
+    failed_pods: Sequence[str] = (),
+) -> MetricSnapshot:
+    """Merge per-pod snapshots into one MetricSnapshot retaining ``by_pod`` detail."""
+    if not pod_snapshots:
+        detail = ", ".join(failed_pods) if failed_pods else "none"
+        raise RuntimeCapabilityError(f"no healthy pods returned prefix cache metrics (failed: {detail})")
+    by_pod: dict[str, dict[int, RankMetrics]] = {}
+    flat_by_rank: dict[int, RankMetrics] = {}
+    metric_names: dict[str, str] = {}
+    raw_sections: list[str] = []
+    spec_by_rank: dict[int, dict[str, float]] = {}
+    spec_metric_names: dict[str, str] = {}
+    spec_errors: list[str] = []
+    flat_index = 0
+    for pod in sorted(pod_snapshots):
+        snap = pod_snapshots[pod]
+        by_pod[pod] = dict(snap.by_rank)
+        metric_names.update(snap.metric_names)
+        raw_sections.append(f"# POD: {pod}\n{snap.raw_text}")
+        if snap.spec_decode_error:
+            spec_errors.append(f"{pod}: {snap.spec_decode_error}")
+        if snap.spec_decode is not None:
+            spec_metric_names.update(snap.spec_decode.metric_names)
+        for engine_id in sorted(snap.by_rank):
+            flat_by_rank[flat_index] = snap.by_rank[engine_id]
+            if snap.spec_decode is not None and engine_id in snap.spec_decode.by_rank:
+                spec_by_rank[flat_index] = dict(snap.spec_decode.by_rank[engine_id])
+            flat_index += 1
+    merged_spec = SpecDecodeSnapshot(spec_by_rank, spec_metric_names) if spec_by_rank else None
+    merged_spec_error = "; ".join(spec_errors) or None
+    return MetricSnapshot(
+        by_rank=flat_by_rank,
+        metric_names=metric_names,
+        raw_text="\n".join(raw_sections),
+        spec_decode=merged_spec,
+        spec_decode_error=merged_spec_error,
+        by_pod=by_pod,
+        failed_pods=tuple(sorted(set(failed_pods))),
+    )
+
+
+def _diff_pod_snapshots(before: MetricSnapshot, after: MetricSnapshot) -> ActualMetrics:
+    before_pods = before.by_pod or {}
+    after_pods = after.by_pod or {}
+    all_pods = sorted(set(before_pods) | set(after_pods) | set(before.failed_pods) | set(after.failed_pods))
+    by_pod: dict[str, dict[str, Any]] = {}
+    flat_by_rank: dict[int, RankMetrics] = {}
+    skipped_pods: list[str] = []
+    flat_index = 0
+    total_queries = 0
+    total_hits = 0
+    total_ext_queries = 0
+    total_ext_hits = 0
+    has_ext = False
+
+    for pod in all_pods:
+        if pod not in before_pods or pod not in after_pods:
+            skipped_pods.append(pod)
+            continue
+        old_engines = before_pods[pod]
+        new_engines = after_pods[pod]
+        if set(old_engines) != set(new_engines):
+            skipped_pods.append(pod)
+            continue
+        pod_engines: dict[str, dict[str, Any]] = {}
+        pod_rank_deltas: list[RankMetrics] = []
+        pod_q = 0
+        pod_h = 0
+        pod_ext_q = 0
+        pod_ext_h = 0
+        pod_has_ext = False
+        pod_invalid = False
+        for engine_id in sorted(old_engines):
+            old, new = old_engines[engine_id], new_engines[engine_id]
+            q_delta, h_delta = new.queries - old.queries, new.hits - old.hits
+            if q_delta < 0 or h_delta < 0 or h_delta > q_delta:
+                pod_invalid = True
+                break
+            ext_q_delta: int | None = None
+            ext_h_delta: int | None = None
+            if (
+                old.external_queries is not None
+                and new.external_queries is not None
+                and old.external_hits is not None
+                and new.external_hits is not None
+            ):
+                ext_q_delta = new.external_queries - old.external_queries
+                ext_h_delta = new.external_hits - old.external_hits
+                if ext_q_delta < 0 or ext_h_delta < 0 or ext_h_delta > ext_q_delta:
+                    pod_invalid = True
+                    break
+                pod_has_ext = True
+                pod_ext_q += ext_q_delta
+                pod_ext_h += ext_h_delta
+            row_metrics = RankMetrics(
+                q_delta,
+                h_delta,
+                new.kv_cache_usage,
+                external_queries=ext_q_delta,
+                external_hits=ext_h_delta,
+            )
+            pod_rank_deltas.append(row_metrics)
+            engine_dict: dict[str, Any] = {
+                "queries": q_delta,
+                "hits": h_delta,
+                "hit_rate": h_delta / q_delta if q_delta else None,
+                "kv_cache_usage": new.kv_cache_usage,
+            }
+            if ext_q_delta is not None and ext_h_delta is not None:
+                engine_dict["external_queries"] = ext_q_delta
+                engine_dict["external_hits"] = ext_h_delta
+                engine_dict["external_hit_rate"] = ext_h_delta / ext_q_delta if ext_q_delta else None
+            pod_engines[str(engine_id)] = engine_dict
+            pod_q += q_delta
+            pod_h += h_delta
+        if pod_invalid:
+            skipped_pods.append(pod)
+            continue
+        pod_summary: dict[str, Any] = {
+            "engines": pod_engines,
+            "queries": pod_q,
+            "hits": pod_h,
+            "hit_rate": pod_h / pod_q if pod_q else None,
+        }
+        if pod_has_ext:
+            has_ext = True
+            total_ext_queries += pod_ext_q
+            total_ext_hits += pod_ext_h
+            pod_summary["external_queries"] = pod_ext_q
+            pod_summary["external_hits"] = pod_ext_h
+            pod_summary["external_hit_rate"] = pod_ext_h / pod_ext_q if pod_ext_q else None
+        by_pod[pod] = pod_summary
+        for row_metrics in pod_rank_deltas:
+            flat_by_rank[flat_index] = row_metrics
+            flat_index += 1
+        total_queries += pod_q
+        total_hits += pod_h
+
+    if not by_pod:
+        raise RuntimeCapabilityError(
+            f"no valid prefix cache metrics found across pods; skipped: {', '.join(skipped_pods)}"
+        )
+    return ActualMetrics(
+        by_rank=flat_by_rank,
+        global_queries=total_queries,
+        global_hits=total_hits,
+        global_hit_rate=total_hits / total_queries if total_queries else None,
+        global_external_queries=total_ext_queries if has_ext else None,
+        global_external_hits=total_ext_hits if has_ext else None,
+        global_external_hit_rate=(total_ext_hits / total_ext_queries if total_ext_queries else None) if has_ext else None,
+        by_pod=by_pod,
+        skipped_pods=tuple(skipped_pods),
+    )
+
+
 def diff_metrics(before: MetricSnapshot, after: MetricSnapshot) -> ActualMetrics:
     """用两次快照求差得到本次运行的命中统计，并校验计数未回退、hits<=queries。"""
+    if before.by_pod is not None and after.by_pod is not None:
+        return _diff_pod_snapshots(before, after)
     logger.info(
         "[metrics] diff_metrics start before_ranks=%s after_ranks=%s before_names=%s after_names=%s",
         sorted(before.by_rank),
@@ -236,6 +535,9 @@ def diff_metrics(before: MetricSnapshot, after: MetricSnapshot) -> ActualMetrics
     if set(before.by_rank) != set(after.by_rank):
         raise RuntimeCapabilityError("metric snapshots contain different DP ranks")
     by_rank: dict[int, RankMetrics] = {}
+    ext_queries_total = 0
+    ext_hits_total = 0
+    has_ext = False
     for rank in sorted(before.by_rank):
         old, new = before.by_rank[rank], after.by_rank[rank]
         queries, hits = new.queries - old.queries, new.hits - old.hits
@@ -243,7 +545,30 @@ def diff_metrics(before: MetricSnapshot, after: MetricSnapshot) -> ActualMetrics
             raise RuntimeCapabilityError(f"Prefix Cache counter regressed for DP rank {rank}")
         if hits > queries:
             raise RuntimeCapabilityError(f"Prefix Cache hit delta exceeds query delta for DP rank {rank}")
-        by_rank[rank] = RankMetrics(queries, hits, new.kv_cache_usage)
+        ext_queries: int | None = None
+        ext_hits: int | None = None
+        if (
+            old.external_queries is not None
+            and new.external_queries is not None
+            and old.external_hits is not None
+            and new.external_hits is not None
+        ):
+            ext_queries = new.external_queries - old.external_queries
+            ext_hits = new.external_hits - old.external_hits
+            if ext_queries < 0 or ext_hits < 0:
+                raise RuntimeCapabilityError(f"External Prefix Cache counter regressed for DP rank {rank}")
+            if ext_hits > ext_queries:
+                raise RuntimeCapabilityError(f"External Prefix Cache hit delta exceeds query delta for DP rank {rank}")
+            has_ext = True
+            ext_queries_total += ext_queries
+            ext_hits_total += ext_hits
+        by_rank[rank] = RankMetrics(
+            queries,
+            hits,
+            new.kv_cache_usage,
+            external_queries=ext_queries,
+            external_hits=ext_hits,
+        )
         logger.info(
             "[metrics] diff_metrics rank=%d before_queries=%d after_queries=%d query_delta=%d before_hits=%d after_hits=%d hit_delta=%d hit_rate=%s kv_cache_usage_after=%s",
             rank,
@@ -258,24 +583,62 @@ def diff_metrics(before: MetricSnapshot, after: MetricSnapshot) -> ActualMetrics
         )
     total_queries = sum(value.queries for value in by_rank.values())
     total_hits = sum(value.hits for value in by_rank.values())
-    result = ActualMetrics(by_rank, total_queries, total_hits, total_hits / total_queries if total_queries else None)
+    result = ActualMetrics(
+        by_rank,
+        total_queries,
+        total_hits,
+        total_hits / total_queries if total_queries else None,
+        global_external_queries=ext_queries_total if has_ext else None,
+        global_external_hits=ext_hits_total if has_ext else None,
+        global_external_hit_rate=(ext_hits_total / ext_queries_total if ext_queries_total else None) if has_ext else None,
+    )
     logger.info(
-        "[metrics] diff_metrics complete global_queries=%d global_hits=%d global_hit_rate=%s",
+        "[metrics] diff_metrics complete global_queries=%d global_hits=%d global_hit_rate=%s global_external_hit_rate=%s",
         result.global_queries,
         result.global_hits,
         result.global_hit_rate,
+        result.global_external_hit_rate,
     )
     return result
 
 
+def _rank_metrics_to_dict(row: RankMetrics, *, include_hit_rate: bool) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "queries": row.queries,
+        "hits": row.hits,
+        "kv_cache_usage": row.kv_cache_usage,
+    }
+    if include_hit_rate:
+        item["hit_rate"] = row.hits / row.queries if row.queries else None
+    if row.external_queries is not None:
+        item["external_queries"] = row.external_queries
+    if row.external_hits is not None:
+        item["external_hits"] = row.external_hits
+    if include_hit_rate and row.external_queries is not None and row.external_hits is not None:
+        item["external_hit_rate"] = row.external_hits / row.external_queries if row.external_queries else None
+    return item
+
+
 def metrics_to_dict(actual: ActualMetrics) -> dict[str, Any]:
     """把 ActualMetrics 序列化为便于写入 analysis.json 的字典。"""
-    return {
-        "by_dp": {str(rank): {"queries": row.queries, "hits": row.hits, "hit_rate": row.hits / row.queries if row.queries else None, "kv_cache_usage": row.kv_cache_usage} for rank, row in actual.by_rank.items()},
+    result: dict[str, Any] = {
+        "by_dp": {
+            str(rank): _rank_metrics_to_dict(row, include_hit_rate=True)
+            for rank, row in actual.by_rank.items()
+        },
         "global_queries": actual.global_queries,
         "global_hits": actual.global_hits,
         "global_hit_rate": actual.global_hit_rate,
     }
+    if actual.global_external_queries is not None:
+        result["global_external_queries"] = actual.global_external_queries
+        result["global_external_hits"] = actual.global_external_hits
+        result["global_external_hit_rate"] = actual.global_external_hit_rate
+    if actual.by_pod is not None:
+        result["by_pod"] = actual.by_pod
+    if actual.skipped_pods:
+        result["skipped_pods"] = list(actual.skipped_pods)
+    return result
 
 
 def _json_number(value: float) -> float | int:
@@ -568,14 +931,20 @@ def snapshot_to_dict(snapshot: MetricSnapshot, include_raw: bool = True) -> dict
     result: dict[str, Any] = {
         "metric_names": snapshot.metric_names,
         "by_dp": {
-            str(rank): {
-                "queries": row.queries,
-                "hits": row.hits,
-                "kv_cache_usage": row.kv_cache_usage,
-            }
+            str(rank): _rank_metrics_to_dict(row, include_hit_rate=False)
             for rank, row in snapshot.by_rank.items()
         },
     }
+    if snapshot.by_pod is not None:
+        result["by_pod"] = {
+            pod: {
+                str(engine_id): _rank_metrics_to_dict(row, include_hit_rate=False)
+                for engine_id, row in engines.items()
+            }
+            for pod, engines in snapshot.by_pod.items()
+        }
+        if snapshot.failed_pods:
+            result["failed_pods"] = list(snapshot.failed_pods)
     if include_raw:
         result["raw_prometheus"] = snapshot.raw_text
     if snapshot.spec_decode is None:

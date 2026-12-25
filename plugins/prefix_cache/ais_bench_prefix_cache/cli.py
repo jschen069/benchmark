@@ -7,7 +7,7 @@ import logging
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Sequence, TextIO
 
 from . import __version__
 from .artifacts import (
@@ -67,14 +67,85 @@ def _format_run_summary_heading(analysis: dict) -> str:
     )
 
 
+def _render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    """Render a Unicode box-drawing table matching AISBench's summary style."""
+    widths = [
+        max(len(headers[col]), *(len(row[col]) for row in rows))
+        for col in range(len(headers))
+    ]
+
+    def border(left: str, middle: str, right: str, fill: str) -> str:
+        return left + middle.join(fill * (width + 2) for width in widths) + right
+
+    def render_row(values: Sequence[str]) -> str:
+        cells = [f" {values[col]:<{widths[col]}} " for col in range(len(headers))]
+        return "│" + "│".join(cells) + "│"
+
+    lines = [
+        border("╒", "╤", "╕", "═"),
+        render_row(headers),
+        border("╞", "╪", "╡", "═"),
+    ]
+    for index, values in enumerate(rows):
+        lines.append(render_row(values))
+        if index != len(rows) - 1:
+            lines.append(border("├", "┼", "┤", "─"))
+    lines.append(border("╘", "╧", "╛", "═"))
+    return "\n".join(lines)
+
+
+def _format_pod_summary_table(analysis: dict) -> str | None:
+    """Render per-pod Prefix Cache metrics when multi-pod data is present."""
+    actual = analysis.get("actual")
+    by_pod = actual.get("by_pod") if isinstance(actual, dict) else None
+    if not isinstance(by_pod, dict) or not by_pod:
+        return None
+    has_external = any(
+        isinstance(stats, dict)
+        and (stats.get("external_hit_rate") is not None or stats.get("external_queries") is not None)
+        for stats in by_pod.values()
+    )
+    headers: tuple[str, ...] = (
+        ("Pod", "Queries", "Hits", "Hit Rate", "Ext. Hit Rate")
+        if has_external
+        else ("Pod", "Queries", "Hits", "Hit Rate")
+    )
+    rows: list[tuple[str, ...]] = []
+    for pod in sorted(by_pod):
+        stats = by_pod[pod] if isinstance(by_pod[pod], dict) else {}
+        base = (
+            str(pod),
+            str(stats.get("queries", "N/A")),
+            str(stats.get("hits", "N/A")),
+            _format_hit_rate(stats.get("hit_rate")),
+        )
+        if has_external:
+            base = (*base, _format_hit_rate(stats.get("external_hit_rate")))
+        rows.append(base)
+    return _render_table(headers, rows)
+
+
+def _format_skipped_pods_warning(analysis: dict) -> str | None:
+    """Format a warning line when any pod was skipped during multi-pod aggregation."""
+    actual = analysis.get("actual")
+    skipped = actual.get("skipped_pods") if isinstance(actual, dict) else None
+    if not skipped:
+        return None
+    return f"[WARNING] Skipped pods ({len(skipped)}): {', '.join(str(pod) for pod in skipped)}"
+
+
 def _format_run_summary_table(analysis: dict) -> str:
-    """Render the five overall Prefix Cache metrics as a two-column table."""
+    """Render the overall Prefix Cache metrics as a two-column table."""
     actual = analysis.get("actual")
     actual_hit_rate = actual.get("global_hit_rate") if isinstance(actual, dict) else None
     rows = [
         ("Overall Target Hit Rate", _format_hit_rate(analysis.get("requested_target_hit_rate"))),
         ("Overall Theoretical Hit Rate", _format_hit_rate(analysis.get("theoretical_hit_rate"))),
         ("Overall Actual Hit Rate", _format_hit_rate(actual_hit_rate)),
+    ]
+    if isinstance(actual, dict) and actual.get("global_external_hit_rate") is not None:
+        rows.append(("Overall External Hit Rate", _format_hit_rate(actual["global_external_hit_rate"])))
+    rows.extend([
         (
             "Theory vs Actual Difference",
             _format_hit_rate_difference(analysis.get("theory_actual_absolute_difference_pp")),
@@ -83,28 +154,8 @@ def _format_run_summary_table(analysis: dict) -> str:
             "Theory vs Target Difference",
             _format_hit_rate_difference(analysis.get("target_absolute_difference_pp")),
         ),
-    ]
-    headers = ("Prefix Cache Metric", "Value")
-    first_width = max(len(headers[0]), *(len(name) for name, _ in rows))
-    second_width = max(len(headers[1]), *(len(value) for _, value in rows))
-
-    def border(left: str, middle: str, right: str, fill: str) -> str:
-        return left + fill * (first_width + 2) + middle + fill * (second_width + 2) + right
-
-    def row(first: str, second: str) -> str:
-        return f"│ {first:<{first_width}} │ {second:<{second_width}} │"
-
-    lines = [
-        border("╒", "╤", "╕", "═"),
-        row(*headers),
-        border("╞", "╪", "╡", "═"),
-    ]
-    for index, values in enumerate(rows):
-        lines.append(row(*values))
-        if index != len(rows) - 1:
-            lines.append(border("├", "┼", "┤", "─"))
-    lines.append(border("╘", "╧", "╛", "═"))
-    return "\n".join(lines)
+    ])
+    return _render_table(("Prefix Cache Metric", "Value"), rows)
 
 
 class PromptProgress:
@@ -150,6 +201,9 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--overwrite", action="store_true")
     run = sub.choices["run"]
     run.add_argument("--config", type=Path)
+    run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--npu-num", type=int, default=None)
+    run.add_argument("--append-csv", type=Path, default=None)
     validate = sub.add_parser("validate")
     validate.add_argument("--manifest", required=True, type=Path)
     analyze = sub.add_parser("analyze")
@@ -158,6 +212,8 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--after", required=True, type=Path)
     report = sub.add_parser("report")
     report.add_argument("--manifest", required=True, type=Path)
+    report.add_argument("--npu-num", type=int, default=None)
+    report.add_argument("--append-csv", type=Path, default=None)
     return parser
 
 
@@ -408,7 +464,9 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("[cli] inspect_scenario returned result=%s", json.dumps(result, ensure_ascii=False))
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "run":
-            logger.info("[cli] run scenario=%s config=%s", args.scenario, args.config)
+            logger.info("[cli] run scenario=%s config=%s repeat=%s", args.scenario, args.config, args.repeat)
+            if args.repeat < 1:
+                raise PrefixCacheError("--repeat must be a positive integer")
             if execution_timestamp is None:
                 raise PrefixCacheError(
                     "no prepared Manifest found; run prepare --mode text or --mode mm first"
@@ -419,18 +477,42 @@ def main(argv: list[str] | None = None) -> int:
             manifest = _read_manifest(manifest_path)
             mode = _manifest_mode(manifest)
             if mode == "text":
-                result = run_scenario(
-                    args.scenario,
-                    args.config,
-                    execution_timestamp=execution_timestamp,
-                    progress=progress.update,
-                )
-                logger.info("[cli] run mode=%s returned status=%s", mode, result.get("status"))
-                print(_format_run_summary_heading(result))
-                print(_format_run_summary_table(result))
-                print(f"[INFO] Detailed analysis is available at: {result.get('analysis', 'N/A')}")
-                if result.get("round_analysis"):
-                    print(f"[INFO] Round archive is available at: {result['round_analysis']}")
+                if args.npu_num is not None and args.npu_num < 1:
+                    raise PrefixCacheError("--npu-num must be a positive integer")
+                for round_index in range(args.repeat):
+                    if args.repeat > 1:
+                        print(f"[INFO] Starting round {round_index + 1}/{args.repeat}")
+                    result = run_scenario(
+                        args.scenario,
+                        args.config,
+                        execution_timestamp=execution_timestamp,
+                        progress=progress.update,
+                    )
+                    logger.info("[cli] run mode=%s round=%d/%d returned status=%s", mode, round_index + 1, args.repeat, result.get("status"))
+                    print(_format_run_summary_heading(result))
+                    pod_table = _format_pod_summary_table(result)
+                    if pod_table:
+                        print(pod_table)
+                    skipped_warning = _format_skipped_pods_warning(result)
+                    if skipped_warning:
+                        print(skipped_warning)
+                    print(_format_run_summary_table(result))
+                    print(f"[INFO] Detailed analysis is available at: {result.get('analysis', 'N/A')}")
+                    if result.get("round_analysis"):
+                        print(f"[INFO] Round archive is available at: {result['round_analysis']}")
+                    if args.npu_num is not None or args.append_csv is not None:
+                        dataset_cfg = scenario.section("aisbench")["dataset"]
+                        dataset_abbr = dataset_cfg.get("abbr") or manifest["run_id"]
+                        perf = report_performance(
+                            _scenario_work_dir(scenario),
+                            dataset_abbr,
+                            npu_num=args.npu_num,
+                            analysis_path=result.get("analysis"),
+                            manifest=manifest,
+                            append_csv=args.append_csv,
+                        )
+                        if args.append_csv is not None and perf.get("summary_csv"):
+                            print(f"[INFO] Summary CSV appended at: {perf['summary_csv']}")
             else:
                 if args.config is not None:
                     raise PrefixCacheError("run --config is only supported for text mode")
@@ -449,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
                     if service.get("cache_isolation", "reset") != "reset"
                     else {}
                 )
-                result = run_multimodal_benchmark(
+                mm_kwargs = dict(
                     manifest_path=manifest_path,
                     scenarios=manifest["datasets"],
                     inference_url=service["inference_url"],
@@ -467,9 +549,17 @@ def main(argv: list[str] | None = None) -> int:
                     model_abbr=model_cfg["abbr"],
                     model_attr=model_cfg["attr"],
                     model_max_out_len=model_cfg["max_out_len"],
+                    request_rate=model_cfg["request_rate"],
                     **mm_isolation_kwargs,
                 )
-                logger.info("[cli] run mode=%s returned result=%s", mode, result)
+                if args.repeat == 1:
+                    result = run_multimodal_benchmark(**mm_kwargs)
+                else:
+                    result = [
+                        {"round": round_index + 1, "results": run_multimodal_benchmark(**mm_kwargs)}
+                        for round_index in range(args.repeat)
+                    ]
+                logger.info("[cli] run mode=%s repeat=%d returned result=%s", mode, args.repeat, result)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "analyze":
             logger.info(
@@ -482,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("[cli] analyze_snapshots returned status=%s", result.get("status"))
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "report":
+            if args.npu_num is not None and args.npu_num < 1:
+                raise PrefixCacheError("--npu-num must be a positive integer")
             manifest = _read_manifest(args.manifest)
             mode = _manifest_mode(manifest)
             effective = manifest.get("effective_config", {})
@@ -490,6 +582,12 @@ def main(argv: list[str] | None = None) -> int:
             if not configured_work_dir.is_absolute():
                 scenario_source = Path(manifest.get("scenario_path", args.manifest)).resolve()
                 configured_work_dir = (scenario_source.parent / configured_work_dir).resolve()
+            extra_report = args.npu_num is not None or args.append_csv is not None
+            analysis_path = None
+            if extra_report:
+                analysis_artifact = manifest.get("artifacts", {}).get("analysis", {})
+                if isinstance(analysis_artifact, dict) and analysis_artifact.get("name"):
+                    analysis_path = Path(args.manifest).resolve().parent / analysis_artifact["name"]
             if mode == "mm":
                 configured_abbr = aisbench.get("dataset", {}).get("abbr")
                 selected = list(manifest["datasets"])
@@ -500,14 +598,34 @@ def main(argv: list[str] | None = None) -> int:
                         if configured_abbr and len(selected) > 1
                         else configured_abbr or name
                     )
-                    result[name] = report_performance(
-                        configured_work_dir,
-                        scenario_abbr,
-                    )
+                    if extra_report:
+                        result[name] = report_performance(
+                            configured_work_dir,
+                            scenario_abbr,
+                            npu_num=args.npu_num,
+                            analysis_path=analysis_path,
+                            manifest=manifest,
+                            append_csv=args.append_csv,
+                        )
+                    else:
+                        result[name] = report_performance(
+                            configured_work_dir,
+                            scenario_abbr,
+                        )
             else:
                 dataset_cfg = aisbench.get("dataset", {})
                 dataset_abbr = dataset_cfg.get("abbr") or manifest["run_id"]
-                result = report_performance(configured_work_dir, dataset_abbr)
+                if extra_report:
+                    result = report_performance(
+                        configured_work_dir,
+                        dataset_abbr,
+                        npu_num=args.npu_num,
+                        analysis_path=analysis_path,
+                        manifest=manifest,
+                        append_csv=args.append_csv,
+                    )
+                else:
+                    result = report_performance(configured_work_dir, dataset_abbr)
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except PrefixCacheError as exc:

@@ -122,6 +122,9 @@ class CoreTest(unittest.TestCase):
                     "max_out_len": 1,
                     "retry": 2,
                     "batch_size": 1,
+                    "request_rate": 0,
+                    "api_type": "completions",
+                    "enable_thinking": False,
                     "generation_kwargs": {"temperature": 0, "ignore_eos": True},
                 },
             })

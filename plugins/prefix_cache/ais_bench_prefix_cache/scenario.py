@@ -25,11 +25,11 @@ _ALLOWED = {
     "prefix_cache.groups": {"count", "assignment", "overrides"},
     "prefix_cache.groups.assignment": {"mode", "exponent", "weights"},
     "prefix_cache.order": {"strategy"},
-    "service": {"inference_url", "metrics_url", "reset_url", "model", "dp_size", "assume_empty_cache", "cache_isolation", "engine_label_map", "timeout_seconds", "api_key", "poll_interval_seconds"},
+    "service": {"inference_url", "metrics_url", "metrics_urls", "reset_url", "model", "dp_size", "assume_empty_cache", "cache_isolation", "engine_label_map", "timeout_seconds", "api_key", "poll_interval_seconds"},
     "validation": {"target_warning_pp", "actual_warning_pp"},
     "aisbench": {"config", "work_dir", "extra_args", "dataset", "model", "steady_state"},
     "aisbench.dataset": {"abbr", "input_columns", "output_column", "prompt_template", "pred_role"},
-    "aisbench.model": {"abbr", "attr", "stream", "max_out_len", "retry", "batch_size", "generation_kwargs"},
+    "aisbench.model": {"abbr", "attr", "stream", "max_out_len", "retry", "batch_size", "request_rate", "api_type", "enable_thinking", "generation_kwargs"},
     "multimodal": {"mmmu_parquet_dir", "scenarios"},
 }
 
@@ -41,9 +41,10 @@ _MODES = {
     "selection": {"random", "indices", "question_sha256", "mixed"},
     "suffix": {"records", "source_tail"},
     "assignment": {"uniform", "zipf", "weights"},
-    "order": {"sequential", "within_group_shuffle", "interleave", "global_shuffle", "input_len_asc"},
+    "order": {"sequential", "within_group_shuffle", "interleave", "global_shuffle", "input_len_asc", "palindrome"},
     "cache": {"cold", "warmup"},
     "cache_isolation": {"reset", "auto", "cache_salt", "block0_reroll", "none"},
+    "api_type": {"completions", "chat"},
 }
 
 
@@ -257,6 +258,10 @@ class Scenario:
     def cache_isolation(self) -> str:
         return self.data["service"]["cache_isolation"]
 
+    @property
+    def use_chat_api(self) -> bool:
+        return self.data["aisbench"]["model"].get("api_type") == "chat"
+
     def section(self, name: str) -> dict[str, Any]:
         """按段名取配置，如 scenario.section("service")。"""
         return self.data[name]
@@ -282,6 +287,34 @@ def with_execution_timestamp(scenario: Scenario, timestamp: str) -> Scenario:
         raise ScenarioValidationError("run.output_dir must have a final directory name")
     data["run"]["output_dir"] = str(output_dir.parent / f"{output_dir.name}_{timestamp}")
     return Scenario(scenario.source_path, data)
+
+
+def _normalize_metrics_endpoint(entry: Any, path: str) -> str:
+    """Normalize a metrics endpoint URL or legacy POD_INFO ``host:port`` shorthand."""
+    if not isinstance(entry, str) or not entry.strip():
+        raise ScenarioValidationError(f"{path} entries must be non-empty strings")
+    value = entry.strip()
+    if value.startswith(("http://", "https://")):
+        return value
+    if value.startswith("["):
+        if "]:" not in value:
+            raise ScenarioValidationError(f"invalid metrics endpoint: {value!r}")
+        host_part, port_part = value.split("]:", 1)
+        host = host_part[1:]
+        if not host or not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+            raise ScenarioValidationError(f"invalid metrics endpoint: {value!r}")
+        return f"http://[{host}]:{port_part}/metrics"
+    if value.count(":") > 1:
+        host, port_part = value.rsplit(":", 1)
+        if not host or not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+            raise ScenarioValidationError(f"invalid metrics endpoint: {value!r}")
+        return f"http://[{host}]:{port_part}/metrics"
+    if ":" not in value:
+        raise ScenarioValidationError(f"invalid metrics endpoint: {value!r}")
+    host, port_part = value.split(":", 1)
+    if not host or not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+        raise ScenarioValidationError(f"invalid metrics endpoint: {value!r}")
+    return f"http://{host}:{port_part}/metrics"
 
 
 def _resolve_path(base: Path, value: str) -> str:
@@ -515,6 +548,14 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     for field in ("inference_url", "metrics_url", "model"):
         if not isinstance(service.get(field), str) or not service[field]:
             raise ScenarioValidationError(f"service.{field} must be a non-empty string")
+    service.setdefault("metrics_urls", [])
+    metrics_urls = service.get("metrics_urls")
+    if not isinstance(metrics_urls, list):
+        raise ScenarioValidationError("service.metrics_urls must be a list of URLs or host:port strings")
+    service["metrics_urls"] = [
+        _normalize_metrics_endpoint(entry, f"service.metrics_urls[{index}]")
+        for index, entry in enumerate(metrics_urls)
+    ]
     validation = _require_dict(data["validation"], "validation")
     validation.setdefault("target_warning_pp", 1.0)
     validation.setdefault("actual_warning_pp", 5.0)
@@ -538,6 +579,9 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     model_cfg.setdefault("max_out_len", 1)
     model_cfg.setdefault("retry", 2)
     model_cfg.setdefault("batch_size", 1)
+    model_cfg.setdefault("request_rate", 0)
+    model_cfg.setdefault("api_type", "completions")
+    model_cfg.setdefault("enable_thinking", False)
     model_cfg.setdefault("generation_kwargs", {"temperature": 0, "ignore_eos": True})
     for field in ("config", "work_dir"):
         if not isinstance(aisbench[field], str) or not aisbench[field]:
@@ -577,6 +621,23 @@ def _validate(raw: dict[str, Any], source: Path, *, mode: str = "text") -> dict[
     if isinstance(retry, bool) or not isinstance(retry, int) or retry < 0:
         raise ScenarioValidationError("aisbench.model.retry must be a non-negative integer")
     _positive(model_cfg["batch_size"], "aisbench.model.batch_size")
+    request_rate = model_cfg["request_rate"]
+    if (
+        isinstance(request_rate, bool)
+        or not isinstance(request_rate, (int, float))
+        or not (0 <= request_rate <= 64000)
+    ):
+        raise ScenarioValidationError("aisbench.model.request_rate must be a number in [0, 64000]")
+    if model_cfg["api_type"] not in _MODES["api_type"]:
+        raise ScenarioValidationError(
+            f"aisbench.model.api_type must be one of {sorted(_MODES['api_type'])}"
+        )
+    if not isinstance(model_cfg["enable_thinking"], bool):
+        raise ScenarioValidationError("aisbench.model.enable_thinking must be a boolean")
+    if mode == "text" and model_cfg["enable_thinking"] and model_cfg["api_type"] != "chat":
+        raise ScenarioValidationError(
+            "aisbench.model.enable_thinking requires aisbench.model.api_type='chat'"
+        )
     if not isinstance(model_cfg["generation_kwargs"], dict):
         raise ScenarioValidationError("aisbench.model.generation_kwargs must be an object")
     multimodal.setdefault("scenarios", [MULTIMODAL_SCENARIOS[0]])

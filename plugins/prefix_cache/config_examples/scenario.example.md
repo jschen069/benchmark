@@ -39,7 +39,7 @@
 - `prefix_cache.order`（即 `order` 对象）：`strategy`；
 - `aisbench`：`config`、`work_dir`、`extra_args`、`steady_state`、`dataset`、`model`；
 - `aisbench.dataset`：`abbr`、`input_columns`、`output_column`、`prompt_template`、`pred_role`；
-- `aisbench.model`：`abbr`、`attr`、`stream`、`max_out_len`、`retry`、`batch_size`、`generation_kwargs`；
+- `aisbench.model`：`abbr`、`attr`、`stream`、`max_out_len`、`retry`、`batch_size`、`request_rate`、`api_type`、`enable_thinking`、`generation_kwargs`；
 - `multimodal`：`mmmu_parquet_dir`、`scenarios`；
 - 其余对象的允许字段由下文对应字段表完整列出。
 
@@ -447,7 +447,8 @@ Zipf 分配：
 - `within_group_shuffle`：各组内部打乱，再按组输出；
 - `interleave`：各组轮转交错，默认，适合多租户流量；
 - `global_shuffle`：全局确定性打乱。
-- `input_len_asc`：每个 Prefix Group 内按输入长度从短到长排列，再按组轮转交错；相同长度保持原始稳定顺序。
+- `input_len_asc`：每个 Prefix Group 内按输入长度从短到长排列，再按组轮转交错；相同长度保持原始稳定顺序；
+- `palindrome`：回文/交替逆序：按组交错排布时偶数轮（0, 2, 4, ...）逆序、奇数轮正序，模拟往返热点与缓存淘汰压测。
 
 理论水位总是按最终发送顺序重新模拟。若要模拟无预热时 Cache 从短请求到长请求逐步建立，配置 `prefix_cache.mode="cold"` 与 `order.strategy="input_len_asc"`。prepare 会按该顺序生成并落盘，run 阶段即使存在并发任务，也会按每个 `(group_id, dp_rank)` lane 的 `lane_sequence` 严格串行发送；前一条完成后才放行下一条。不同 Group/DP 的 Cache 独立，可彼此并行。
 
@@ -467,20 +468,53 @@ Zipf 分配：
 
 | 字段 | 必填 | 默认值 | 作用 |
 |---|---:|---|---|
-| `inference_url` | 否 | `"http://127.0.0.1:8000/v1/completions"` | `run` 的 vLLM 推理接口；probe、warmup 和正式请求均使用，接口路径必须与 `prepare`/`run` 的模式匹配。 |
-| `metrics_url` | 否 | `"http://127.0.0.1:8000/metrics"` | `run` 采集 baseline/after 的 Prometheus 地址。 |
+| `inference_url` | 否 | `"http://127.0.0.1:8000/v1/completions"` | `run` 的 vLLM 推理接口；probe、warmup 和正式请求均使用，接口路径必须与 `prepare`/`run` 模式及 `aisbench.model.api_type` 匹配。 |
+| `metrics_url` | 否 | `"http://127.0.0.1:8000/metrics"` | 单入口场景 `run` 采集 baseline/after 的 Prometheus 地址。 |
+| `metrics_urls` | 否 | `[]` | 多节点 / PD 分离并发抓取的 Prometheus `/metrics` 地址列表。支持完整 URL 或 `ip:port`、`[ipv6]:port`、`ipv6:port` 简写（自动补全为 `http://.../metrics`）。非空时优先于 `metrics_url`，并发抓取并容错聚合全局命中率，单 Pod/engine 明细写入 `actual.by_pod`。 |
 | `reset_url` | 否 | `"http://127.0.0.1:8000/reset_prefix_cache"` | 正式统计前清空 Prefix Cache；为空或失败时仅在显式启用 `assume_empty_cache` 后继续。 |
-| `model` | 否 | `"model-name"` | completion 请求体中的模型名。不会写入最小 `requests.jsonl`。 |
-| `dp_size` | 否 | `2` | 单入口内部 DP rank 数。离线用于 cold 路由/warmup 计划；在线用于逐 DP 探活、预热和指标完整性校验。 |
+| `model` | 否 | `"model-name"` | completion/chat 请求体中的模型名（不会写入最小 `requests.jsonl`）；当 `/metrics` 样本包含 `model_name` 标签时，同时用于精确过滤目标模型的指标。 |
+| `dp_size` | 否 | `2` | 单入口内部可定向路由的 DP rank 数。离线用于 cold 路由/warmup 计划；在线用于逐 DP 探活、预热和指标完整性校验。多节点 / PD 分离场景取值见 9.1 节。 |
 | `assume_empty_cache` | 否 | `false` | reset 不可用时是否由用户显式保证缓存为空；启用后记录 `ASSUME_EMPTY_CACHE`。 |
+| `cache_isolation` | 否 | `"reset"` | 跨轮缓存隔离策略：`"reset"`（调用 `reset_url`）、`"auto"`（探测 `cache_salt`，不支持时回退 `block0_reroll`）、`"cache_salt"`（强制使用 `cache_salt`）、`"block0_reroll"`（每轮重掷 Block 0 绕过旧缓存）、`"none"`（关闭隔离并记录 `CACHE_ISOLATION_NONE` 告警）。 |
 | `engine_label_map` | 否 | `{}` | Prometheus `engine` 标签到 DP rank 的显式映射；未配置时尝试解析标签尾部数字。 |
 | `timeout_seconds` | 否 | `30` | probe、reset、warmup、metrics HTTP 请求超时秒数。 |
 | `api_key` | 否 | `""` | 推理 API Bearer Token。Manifest 不保存明文，只记录是否配置；Scenario 文件本身仍需限制权限。 |
-| `poll_interval_seconds` | 否 | `5.0` | AISBench 正式压测期间轮询 `metrics_url` 的间隔秒数；设为 `0` 可关闭 KV Cache 周期采样，baseline/after 仍会采集。 |
+| `poll_interval_seconds` | 否 | `5.0` | AISBench 正式压测期间轮询指标接口的间隔秒数；设为 `0` 可关闭 KV Cache 周期采样，baseline/after 仍会采集。 |
 
-> `inference_url` 的接口路径取决于执行模式：使用 `--mode mm` 时必须配置为 Chat Completions 接口（例如 `http://127.0.0.1:8000/v1/chat/completions`）；使用 `--mode text` 时必须配置为 Completions 接口（例如 `http://127.0.0.1:8000/v1/completions`）。两种接口不能混用。
+> `inference_url` 的接口路径取决于执行模式与 `aisbench.model.api_type`：使用 `--mode mm` 或纯文本 `api_type="chat"` 时必须配置为 Chat Completions 接口（例如 `http://127.0.0.1:8000/v1/chat/completions`）；使用 `--mode text` 且 `api_type="completions"`（默认）时必须配置为 Completions 接口（例如 `http://127.0.0.1:8000/v1/completions`）。两者不能混用。
 
-> `inspect`、`prepare`、`validate` 不访问服务；`run` 消费全部在线字段。当前支持一个 HTTP 入口及其内部多个 DP，不支持多个独立 vLLM 实例。
+> 插件发往 `service` 各端点的 HTTP 请求默认绕过 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，避免内网推理或指标采集被全局代理劫持。
+
+> `inspect`、`prepare`、`validate` 不访问服务；`run` 消费全部在线字段。通过 `service.metrics_urls` 已支持多节点 / PD 分离并发指标采集与按 token 加权聚合。
+
+### 9.1 多节点 / PD 分离与 DP 配置
+
+根据前端推理入口是否支持 `X-data-parallel-rank` 跨节点定向路由，选择对应的 `dp_size` 和 `metrics_urls` 设置：
+
+1. **统一网关支持 `X-data-parallel-rank` 跨节点路由**（如 2 节点 × 每节点 2 DP = 共 4 个可路由 DP rank）：
+   - `inference_url`：填写统一入口 URL；
+   - `dp_size`：填写总可路由 DP 数（如 `4`）；
+   - `metrics_urls`：填写全部节点/Pod 的 `/metrics`（支持 `ip:port` 简写）。
+2. **PD 分离 / 普通负载均衡代理**（前端 Proxy 自行调度到多个 Prefill Pod，不支持按 Header 指定 DP rank）：
+   - `inference_url`：填写 Proxy 统一入口 URL；
+   - `dp_size`：**建议设为 `1`**，避免 precheck/warmup/cold 发送网关不识别的 `X-data-parallel-rank`；
+   - `metrics_urls`：填写全部 Prefill（或 P+D）Pod 的 `/metrics`。多 Pod 模式使用 `parse_pod_metrics()` 自动解析每个 Pod 内部的全部 `engine`，不强制校验 `0..dp_size-1`；
+   - `cache_isolation`：建议设为 `"auto"`（探测 `cache_salt`，不支持时自动回退到 `block0_reroll`），或在外部完成全局缓存重置后设 `assume_empty_cache: true`。
+
+示例：
+
+```json
+"service": {
+  "inference_url": "http://10.0.0.10:8000/v1/completions",
+  "metrics_url": "http://10.0.0.11:8000/metrics",
+  "metrics_urls": ["10.0.0.11:8000", "10.0.0.12:8000", "[fd00::13]:8000"],
+  "reset_url": null,
+  "model": "deepseek-v4",
+  "dp_size": 1,
+  "cache_isolation": "auto",
+  "assume_empty_cache": false
+}
+```
 
 ## 10. `validation`
 
@@ -559,6 +593,9 @@ Zipf 分配：
 | `max_out_len` | `1` | AISBench Model 的兜底最大输出长度。正式请求优先使用 full.jsonl 中每行的 `max_tokens`。 |
 | `retry` | `2` | API 失败重试次数，必须是非负整数。重试请求也可能进入服务端累计指标，应结合服务稳定性谨慎调整。 |
 | `batch_size` | `1` | AISBench API Model 最大并发基值，必须是正整数；cold 模式同一 lane 仍由插件严格串行。 |
+| `request_rate` | `0` | 请求发送速率上限（req/s），默认 `0`（不限速），合法范围 `[0, 64000]`；同时支持纯文本与多模态，并使 `aisbench.extra_args` 中的 `--request-rate` 覆盖生效。 |
+| `api_type` | `"completions"` | 纯文本推理接口类型，可选 `"completions"` 或 `"chat"`；设为 `"chat"` 时切换至 `VLLMPrefixCacheChatAPI`（支持 `X-data-parallel-rank` 路由及在线 precheck/warmup/cache_salt 自动切 Chat 格式），需与 `service.inference_url` 路径一致。 |
+| `enable_thinking` | `false` | 布尔值；设为 `true` 时自动向 `generation_kwargs.chat_template_kwargs` 合并 `enable_thinking: true`，纯文本模式下要求 `api_type="chat"`。 |
 | `generation_kwargs` | `{"temperature":0,"ignore_eos":true}` | 合并到 vLLM 请求的生成参数对象，可增加 `top_p` 等当前服务支持的 JSON 参数。 |
 
 整个 `aisbench` 段及其 `dataset`、`model` 子段都可省略，省略字段会补齐当前默认值。`config`、`work_dir` 必须是非空字符串；`steady_state` 必须是布尔值（默认 `false`）；`extra_args` 必须是以 CLI 参数名为 key 的 JSON 对象，key 必须以 `-` 开头，默认值为 `{}`。旧的扁平字符串数组格式会在 Scenario 加载阶段被拒绝，应把 `["--num-warmups", "0"]` 迁移为 `{"--num-warmups": 0}`。插件的 Group × DP warmup 与 AISBench perf 自带预热互相独立：当前设置只关闭后者，使 baseline 之后只包含正式请求；由于示例的 `prefix_cache.mode` 为 `"warmup"`，正式 baseline 之前仍会执行每个 Group × DP 的插件预热。离线命令不消费这些在线参数，`run` 才会渲染配置并启动 AISBench。Python 类型、Manifest 工件路径、DP 路由和 Prefix Cache Inferencer 属于插件内部不变量，不允许在 Scenario 中替换。
@@ -652,7 +689,7 @@ validate 日志写入 Manifest 对应时间戳目录的 `log/<run_id>.validate.l
 
 ### 15.4 `run`
 
-`run --scenario` 查找该 Scenario 最近一次由 `prepare` 生成的 Manifest，复用任务时间戳，并从 Manifest 自动识别 text/mm 模式；若没有 prepared Manifest，会提示先执行 `prepare --mode text|mm`。随后执行对应模式的 AISBench 压测；text 模式还会依次执行逐 DP probe、reset、可选的每组每 DP warmup、baseline、AISBench perf、after 和指标差分。`--config <path>` 仅支持 text 模式临时覆盖 AISBench 配置。text 模式结束时，stdout 打印带时间和 `run_id` 的结果标题、五项总体指标表格以及完整 analysis 路径；mm 模式 stdout 返回 AISBench 多模态任务结果 JSON，性能指标通过 `report` 查看。Prefix Cache 插件日志只写入 `log/<run_id>.run.log`，AISBench 子进程的运行输出继续实时显示在 CLI 中。插件日志不输出 Prompt 正文、API key 或 Authorization Header。
+`run --scenario` 查找该 Scenario 最近一次由 `prepare` 生成的 Manifest，复用任务时间戳，并从 Manifest 自动识别 text/mm 模式；若没有 prepared Manifest，会提示先执行 `prepare --mode text|mm`。随后执行对应模式的 AISBench 压测；text 模式还会依次执行逐 DP probe、按 `service.cache_isolation` 隔离缓存（默认 reset）、可选的每组每 DP warmup、baseline、AISBench perf、after 和指标差分。`--config <path>` 仅支持 text 模式临时覆盖 AISBench 配置。可选参数还包括：`--repeat N`（默认 `1`，单命令连续运行多轮，支持 text/mm）、`--npu-num N`（计算单卡吞吐与 QPS/QPM 衍生指标）和 `--append-csv <path>`（将结果原子追加/合并到汇总 CSV）；`report --manifest <path>` 同样支持 `--npu-num` 与 `--append-csv`。text 模式结束时，stdout 打印带时间和 `run_id` 的结果标题；多节点/PD 分离模式下会**先打印逐 Pod 明细表**（含 `Queries`、`Hits`、`Hit Rate` 及可选 `Ext. Hit Rate` 列）和可选 `[WARNING] Skipped pods (...)` 告警，再打印总体指标汇总表（若服务端暴露 `vllm:external_prefix_cache_*`，会自动追加 `Overall External Hit Rate` 一行，命中率为所有健康 Pod **按 token 加权聚合**）以及完整 analysis 路径；单机模式输出保持不变，单 engine 明细保存在 `analysis.json` 中。mm 模式 stdout 返回 AISBench 多模态任务结果 JSON，性能指标通过 `report` 查看。Prefix Cache 插件日志只写入 `log/<run_id>.run.log`，AISBench 子进程的运行输出继续实时显示在 CLI 中。插件日志不输出 Prompt 正文、API key 或 Authorization Header。
 
 ### 15.5 `analyze`
 
@@ -772,13 +809,13 @@ Manifest 顶层字段：
 | `prefix_cache.target_hit_rate`、`minimum_non_shared_length`、`seed_blocks` | 目标 token 命中率、最小非共享长度和 seed Block 数。 |
 | `prefix_cache.groups.count`、`assignment`、`groups` | 组数、组分配策略和逐组覆盖；组覆盖只落盘实际存在的键。 |
 | `prefix_cache.order.strategy` | 正式请求排序策略。 |
-| `service.inference_url`、`metrics_url`、`reset_url`、`model` | 在线推理、指标、缓存重置地址和模型名。 |
+| `service.inference_url`、`metrics_url`、`metrics_urls`、`reset_url`、`model` | 在线推理、单入口/多节点指标、缓存重置地址和模型名。 |
 | `service.dp_size`、`engine_label_map` | DP 数及可选的 metrics engine label 到 DP rank 映射。 |
 | `service.timeout_seconds`、`poll_interval_seconds` | HTTP 超时和正式压测期间 KV 指标轮询间隔。 |
-| `service.assume_empty_cache` | 无法 reset 时是否按显式配置继续并告警。 |
+| `service.assume_empty_cache`、`cache_isolation` | 无法 reset 时是否按显式配置继续并告警，以及跨轮缓存隔离策略。 |
 | `service.api_key_configured` | 是否配置过 API key；仅保存布尔值，不保存密钥明文。 |
 | `aisbench.config`、`work_dir`、`extra_args`、`steady_state` | AISBench 模板、工作目录、附加 CLI 参数和稳态统计开关。 |
-| `aisbench.dataset`、`model` | Dataset reader/prompt/评测角色与 API Model 流式、重试、并发、生成参数；完整子字段见第 11 节。 |
+| `aisbench.dataset`、`model` | Dataset reader/prompt/评测角色与 API Model 流式、重试、并发、`request_rate`、`api_type`、`enable_thinking`、生成参数；完整子字段见第 11 节。 |
 | `validation.target_warning_pp`、`actual_warning_pp` | 理论目标偏差和理论/实际偏差的告警阈值，单位为百分点。 |
 | `output.output_key` | requests.jsonl 是否输出 `max_tokens` 或 `output_tokens`。 |
 
@@ -899,6 +936,11 @@ Manifest 不保存 `service.api_key` 明文；它会被替换为 `effective_conf
 
 reset 无法执行但 `assume_empty_cache=true` 时还可能添加 `ASSUME_EMPTY_CACHE`，其中 `message` 说明是未配置 reset URL，还是 reset 请求失败后继续。
 
+跨轮缓存隔离相关告警：
+
+- `CACHE_ISOLATION_NONE`：`service.cache_isolation="none"` 时记录，提示跨轮缓存隔离已关闭；
+- `CACHE_ISOLATION_FALLBACK`：`service.cache_isolation="auto"` 探测到服务不支持 `cache_salt` 时记录，表示已自动回退至 `block0_reroll`。
+
 ### 17.2 `theory`
 
 | 字段 | 含义 |
@@ -919,7 +961,9 @@ reset 无法执行但 `assume_empty_cache=true` 时还可能添加 `ASSUME_EMPTY
 | `runtime.phases` | 在线阶段顺序；通常为 `precheck`、`reset`、可选 `warmup`、`baseline`、`formal`、`after`。 |
 | `runtime.precheck.ok` | 每个 DP 都能完成探针请求并解析必需指标时为 `true`。 |
 | `runtime.precheck.ranks` | 指标中成功识别出的 DP rank 列表。 |
-| `runtime.precheck.metric_names` | 本次实际匹配到的 queries/hits/KV Prometheus 指标名。 |
+| `runtime.precheck.metric_names` | 本次实际匹配到的 queries/hits/KV（及可选 `external_queries`/`external_hits`）Prometheus 指标名。 |
+| `runtime.precheck.pods` / `failed_pods` | 仅多节点模式（`service.metrics_urls` 非空）存在，记录健康 Pod 列表与抓取失败的 Pod 列表。 |
+| `runtime.cache_isolation` | 跨轮缓存隔离策略执行详情，包含 `configured`、`effective`、`round_id`，以及可选的 `probe`、`cache_salt`、`round_analysis_path`。 |
 | `runtime.warmup[]` | 仅 warmup 模式存在，记录逐组逐 DP 的预热发送结果。 |
 | `runtime.warmup[].group_id`、`dp_rank` | 被预热的 Prefix Group 和 DP rank。 |
 | `runtime.warmup[].success` | 该预热请求是否成功；当前只有成功项会完成落盘。 |
@@ -938,6 +982,9 @@ reset 无法执行但 `assume_empty_cache=true` 时还可能添加 `ASSUME_EMPTY
 | `*.by_dp.<rank>.queries` | 截止快照时该 DP 累计查询的 Prefix Cache token 数。 |
 | `*.by_dp.<rank>.hits` | 截止快照时该 DP 累计命中的 Prefix Cache token 数。 |
 | `*.by_dp.<rank>.kv_cache_usage` | 快照时刻该 DP 的 KV Cache 使用比例；范围通常为 0～1，1 表示 100%，不是累计 counter。 |
+| `*.by_dp.<rank>.external_queries` / `external_hits` | 可选；仅当服务端暴露 `vllm:external_prefix_cache_{queries,hits}[_total]` 时出现。 |
+| `*.by_pod.<pod_url>.<engine_id>` | 可选；仅多节点模式存在，保留每个 Pod 下各 `engine` 的原始累计指标。 |
+| `*.failed_pods` | 可选；仅多节点模式存在，记录本次快照抓取或解析失败的 Pod URL。 |
 | `*.spec_decode.available` | 本次快照是否解析到投机推理指标。 |
 | `*.spec_decode.metric_names` | 实际采用的投机推理 counter/gauge 名，例如 `draft_tokens`、`accepted_tokens`、`emitted_tokens`、`draft_acceptance_rate`、`efficiency`。 |
 | `*.spec_decode.by_dp.<rank>` | 截止快照时该 DP 的投机推理累计值；缺失的指标不会出现在该 rank 下。 |
@@ -989,10 +1036,14 @@ reset 无法执行但 `assume_empty_cache=true` 时还可能添加 `ASSUME_EMPTY
 |---|---|
 | `actual.by_dp.<rank>.queries`、`hits` | after-baseline 得到的正式 query/hit token 数。 |
 | `actual.by_dp.<rank>.hit_rate` | `hits / queries`；queries 为 0 时是 `null`。 |
+| `actual.by_dp.<rank>.external_queries`、`external_hits`、`external_hit_rate` | 可选；外置/分层 Prefix Cache 的正式增量与命中率，缺失时不伪造为 0。 |
 | `actual.by_dp.<rank>.kv_cache_usage` | after 快照时该 DP 的瞬时 KV 使用比例。 |
 | `actual.by_dp.<rank>.kv_cache_usage_avg`、`kv_cache_usage_peak` | 正式运行期间轮询得到的该 DP 均值和峰值；仅在线 run 有轮询样本时有意义。 |
-| `actual.global_queries`、`global_hits` | 所有 DP 正式 counter 增量之和。 |
+| `actual.global_queries`、`global_hits` | 所有 DP（或多节点健康 Pod）正式 counter 增量之和。 |
 | `actual.global_hit_rate` | `global_hits / global_queries`，即最终实际 token 命中率。 |
+| `actual.global_external_queries`、`global_external_hits`、`global_external_hit_rate` | 可选；全局外置/分层 Prefix Cache 增量与 token 加权命中率。 |
+| `actual.by_pod.<pod_url>` | 可选；仅多节点模式存在，包含 `engines`（各 engine 明细）、`queries`、`hits`、`hit_rate` 及可选 `external_*`。 |
+| `actual.skipped_pods` | 可选；仅多节点模式存在，记录因抓取失败、engine 集合变化或计数回退被跳过的 Pod URL。 |
 | `actual.global_kv_cache_usage_avg`、`global_kv_cache_usage_peak` | 对全部 DP 轮询样本聚合的全局均值和单点峰值。 |
 
 注意：`kv_cache_usage`、`kv_cache_usage_avg` 和 `kv_cache_usage_peak` 的原始值都是 0～1 比例。例如 `0.0083` 表示约 `0.83%`，展示成百分数时需要乘以 100。
