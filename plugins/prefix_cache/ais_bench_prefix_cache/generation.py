@@ -1506,20 +1506,41 @@ def find_boundary_safe_token_ids(tokenizer: TokenizerLike, minimum: int) -> list
     return result
 
 
+DEFAULT_BLOCK0_SLOT_TOKENS = 8
+
+
+def resolve_block0_slot_tokens(block_size: int) -> int:
+    """Return the fixed prefix-slot token count reserved inside Block 0."""
+    return min(DEFAULT_BLOCK0_SLOT_TOKENS, block_size)
+
+
 def find_pairwise_safe_token_ids(
     tokenizer: TokenizerLike,
     safe_ids: Sequence[int],
     limit: int = 32,
 ) -> list[int]:
-    """Select boundary-safe tokens whose decoded texts never merge in any pairwise order."""
-    selected: list[int] = []
-    texts: dict[int, str] = {}
+    """Select boundary-safe tokens whose decoded texts never merge in any pairwise order.
+
+    Pure ASCII alphanumeric words (e.g. ``" a"``, ``" in"``, ``" to"``) are
+    prioritized ahead of punctuation/symbol tokens so rerolled boundaries are
+    far less likely to merge with natural corpus text.
+    """
+    alnum_first: list[tuple[int, str]] = []
+    others: list[tuple[int, str]] = []
     for token_id in dict.fromkeys(safe_ids):
         text = tokenizer.decode([token_id], skip_special_tokens=False)
         if not text or tokenizer.encode(text, add_special_tokens=False) != [token_id]:
             continue
         if tokenizer.encode(text + text, add_special_tokens=False) != [token_id, token_id]:
             continue
+        stripped = text.lstrip(" ")
+        if text.isascii() and stripped and stripped.isalnum():
+            alnum_first.append((token_id, text))
+        else:
+            others.append((token_id, text))
+    selected: list[int] = []
+    texts: dict[int, str] = {}
+    for token_id, text in (*alnum_first, *others):
         if any(
             tokenizer.encode(texts[existing] + text, add_special_tokens=False) != [existing, token_id]
             or tokenizer.encode(text + texts[existing], add_special_tokens=False) != [token_id, existing]
@@ -1534,8 +1555,61 @@ def find_pairwise_safe_token_ids(
         raise ArtifactValidationError(
             "tokenizer does not have at least two pairwise boundary-safe tokens for block0_reroll slots"
         )
-    logger.info("[gen] find_pairwise_safe_token_ids candidates=%d selected=%d", len(safe_ids), len(selected))
+    logger.info(
+        "[gen] find_pairwise_safe_token_ids candidates=%d alnum=%d selected=%d",
+        len(safe_ids), len(alnum_first), len(selected),
+    )
     return selected
+
+
+def build_semantic_slot_frame(
+    tokenizer: TokenizerLike,
+    pairwise_safe_ids: Sequence[int],
+    slot_tokens: int,
+) -> dict[str, Any]:
+    """Choose a short semantic wrapper (e.g. ``Session: ...\\n``) for the Block-0 slot."""
+    if slot_tokens >= 6:
+        for header_text, footer_text in (
+            ("Session:", "\n"),
+            ("Case:", "\n"),
+            ("Session:", " | "),
+        ):
+            header_tokens = tuple(tokenizer.encode(header_text, add_special_tokens=False))
+            footer_tokens = tuple(tokenizer.encode(footer_text, add_special_tokens=False))
+            if not header_tokens or not footer_tokens:
+                continue
+            if tokenizer.decode(header_tokens, skip_special_tokens=False) != header_text:
+                continue
+            if tokenizer.decode(footer_tokens, skip_special_tokens=False) != footer_text:
+                continue
+            body_tokens = slot_tokens - len(header_tokens) - len(footer_tokens)
+            if body_tokens < 4:
+                continue
+            body_safe_ids: list[int] = []
+            for tid in pairwise_safe_ids:
+                text = tokenizer.decode([tid], skip_special_tokens=False)
+                if tokenizer.encode(header_text + text, add_special_tokens=False) != [*header_tokens, tid]:
+                    continue
+                if tokenizer.encode(text + footer_text, add_special_tokens=False) != [tid, *footer_tokens]:
+                    continue
+                body_safe_ids.append(tid)
+            if len(body_safe_ids) >= 4:
+                return {
+                    "header_text": header_text,
+                    "header_tokens": header_tokens,
+                    "footer_text": footer_text,
+                    "footer_tokens": footer_tokens,
+                    "body_tokens": body_tokens,
+                    "body_safe_ids": body_safe_ids,
+                }
+    return {
+        "header_text": "",
+        "header_tokens": (),
+        "footer_text": "",
+        "footer_tokens": (),
+        "body_tokens": slot_tokens,
+        "body_safe_ids": list(pairwise_safe_ids),
+    }
 
 
 def _seed_round_trips(tokenizer: TokenizerLike, seed: Sequence[int]) -> bool:
@@ -1755,9 +1829,14 @@ def build_canonical_prefixes(
     result: dict[str, CanonicalPrefix] = {}
     first_blocks: set[tuple[int, ...]] = set()
     slot_safe_ids: list[int] | None = None
+    slot_tokens = 0
+    slot_frame: dict[str, Any] | None = None
+    used_slots: set[tuple[int, ...]] = set()
     if reserve_block0_slot:
         base_safe_ids = list(safe_ids) if safe_ids is not None else find_boundary_safe_token_ids(tokenizer, max(2, min(64, len(tokenizer))))  # type: ignore[arg-type]
         slot_safe_ids = find_pairwise_safe_token_ids(tokenizer, base_safe_ids)
+        slot_tokens = resolve_block0_slot_tokens(block_size)
+        slot_frame = build_semantic_slot_frame(tokenizer, slot_safe_ids, slot_tokens)
     for group_position, group in enumerate(sorted(group_sources)):
         source_records = list(group_sources[group])
         if not source_records:
@@ -1766,25 +1845,52 @@ def build_canonical_prefixes(
         marker_tokens = 0
         boundaries = list(prefix_lengths[group]) if prefix_lengths is not None else [max_lengths[group]]
         boundaries.append(block_size)
+        if reserve_block0_slot:
+            boundaries.append(slot_tokens)
         repairs: tuple[dict[str, Any], ...] = ()
         if reserve_block0_slot:
-            assert slot_safe_ids is not None
-            block0 = build_unique_seed(
-                tokenizer, slot_safe_ids, f"block0:{group}", block_size,
-                random_seed + group_position * 10007, first_blocks,
-            )
-            source_tokens, indices, hashes = _repeat_tokens(
-                source_records, tokenizer, max(max_lengths[group], block_size)
-            )
-            candidate_tokens = list(block0) + source_tokens[block_size:]
+            assert slot_safe_ids is not None and slot_frame is not None
+            header_tokens: tuple[int, ...] = slot_frame["header_tokens"]
+            footer_tokens: tuple[int, ...] = slot_frame["footer_tokens"]
+            body_tokens: int = slot_frame["body_tokens"]
+            body_safe_ids: list[int] = slot_frame["body_safe_ids"]
+            slot_ids: tuple[int, ...] | None = None
+            for nonce in range(4096):
+                body = build_unique_seed(
+                    None, body_safe_ids, f"block0:{group}", body_tokens,
+                    random_seed + group_position * 10007 + nonce * 997, None,
+                )
+                candidate_slot = header_tokens + body + footer_tokens
+                if candidate_slot in used_slots:
+                    continue
+                if not _seed_round_trips(tokenizer, candidate_slot):
+                    continue
+                slot_ids = candidate_slot
+                break
+            if slot_ids is None:
+                raise ArtifactValidationError(f"unable to construct a unique round-trip-safe block0 slot for {group}")
+            used_slots.add(slot_ids)
+            target_len = max(max_lengths[group], block_size)
+            corpus_needed = max(0, target_len - slot_tokens)
+            if corpus_needed > 0:
+                source_tokens, indices, hashes = _repeat_tokens(
+                    source_records, tokenizer, corpus_needed
+                )
+            else:
+                source_tokens = []
+                indices = (source_records[0].line_index,)
+                hashes = (source_records[0].question_sha256,)
+            candidate_tokens = list(slot_ids) + source_tokens
             candidate_tokens, candidate_text, repairs = _repair_canonical_boundaries(
                 tokenizer, candidate_tokens, boundaries, safe_ids, group,
             )
-            if tuple(candidate_tokens[:block_size]) != block0:
-                raise ArtifactValidationError(f"canonical prefix block0 changed during boundary repair for {group}")
-            block0_text = tokenizer.decode(block0, skip_special_tokens=False)
-            if not candidate_text.startswith(block0_text):
-                raise ArtifactValidationError(f"canonical prefix text does not preserve block0 boundary for {group}")
+            if tuple(candidate_tokens[:slot_tokens]) != slot_ids:
+                raise ArtifactValidationError(f"canonical prefix block0 slot changed during boundary repair for {group}")
+            slot_text = tokenizer.decode(slot_ids, skip_special_tokens=False)
+            if not candidate_text.startswith(slot_text):
+                raise ArtifactValidationError(f"canonical prefix text does not preserve block0 slot boundary for {group}")
+            if tuple(candidate_tokens[:block_size]) in first_blocks:
+                raise ArtifactValidationError(f"canonical prefixes collide in first block for {group}")
             selected = candidate_tokens, indices, hashes, candidate_text
         else:
             # 尝试不同旋转起点，找到首个 block 不与其他组冲突的版本。

@@ -194,6 +194,270 @@ class Block0SlotPrepareAndRerollTest(unittest.TestCase):
             paths = prepare_scenario(source, tokenizer_loader=lambda _: tokenizer)
             self.assertTrue(validate_artifacts(paths.manifest)["ok"])
 
+    def test_pairwise_safe_tokens_prioritize_ascii_alnum_over_punctuation(self):
+        class PunctWordTokenizer:
+            def __init__(self):
+                self.vocab = [
+                    " \"", " '", " {", " }", " (", " <",
+                    " a", " in", " to", " for", " of", " and",
+                ]
+                self._by_len = sorted(enumerate(self.vocab), key=lambda item: -len(item[1]))
+                self.all_special_ids = []
+
+            def __len__(self):
+                return len(self.vocab)
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(self.vocab[i] for i in ids)
+
+            def encode(self, text, add_special_tokens=False):
+                out = []
+                pos = 0
+                while pos < len(text):
+                    matched = False
+                    for idx, piece in self._by_len:
+                        if text.startswith(piece, pos):
+                            out.append(idx)
+                            pos += len(piece)
+                            matched = True
+                            break
+                    if not matched:
+                        out.append(0)
+                        pos += 1
+                return out
+
+        tok = PunctWordTokenizer()
+        selected = find_pairwise_safe_token_ids(tok, list(range(len(tok))), limit=6)
+        selected_texts = [tok.decode([tid]) for tid in selected]
+        self.assertEqual(set(selected_texts), {" a", " in", " to", " for", " of", " and"})
+
+    def test_semantic_short_prefix_slot_preserves_corpus_and_shared_prefix(self):
+        class SemanticMockTokenizer:
+            def __init__(self):
+                self.vocab = [
+                    "Session:", "\n", " a", " in", " to", " for", " of", " and",
+                    " the", " is", " it", " on", " at", " by", " as", " or",
+                    "Question", " how", " many", " balls", " are", " left", " now", ".",
+                    " alpha", " beta", " gamma", " delta", " one", " two", " three", " four",
+                ]
+                self._by_len = sorted(enumerate(self.vocab), key=lambda item: -len(item[1]))
+                self.all_special_ids = []
+
+            def __len__(self):
+                return len(self.vocab)
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(self.vocab[i] for i in ids)
+
+            def encode(self, text, add_special_tokens=False):
+                out = []
+                pos = 0
+                while pos < len(text):
+                    for idx, piece in self._by_len:
+                        if text.startswith(piece, pos):
+                            out.append(idx)
+                            pos += len(piece)
+                            break
+                    else:
+                        # Unknown character fallback: encode deterministically as single slot.
+                        out.append(len(self.vocab) - 1)
+                        pos += 1
+                return out
+
+        tok = SemanticMockTokenizer()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            corpus_line = "Question how many balls are left now."
+            (root / "gsm.jsonl").write_text(
+                "".join(json.dumps({"question": corpus_line}) + "\n" for _ in range(4)),
+                encoding="utf-8",
+            )
+            data = scenario_dict(root, mode="warmup", dp_size=1)
+            data["tokenizer"]["block_size"] = 16
+            data["service"]["cache_isolation"] = "block0_reroll"
+            data["requests"]["input_length"] = {"mode": "fixed", "value": 64}
+            data["requests"]["output_length"] = {"mode": "fixed", "value": 8}
+            data["requests"]["count"] = 4
+            data["prefix_cache"]["target_hit_rate"] = 0.5
+            data["prefix_cache"]["minimum_non_shared_length"] = 16
+            data["prefix_cache"]["seed_blocks"] = 1
+            data["prefix_cache"]["groups"]["count"] = 1
+            source = root / "scenario.json"
+            source.write_text(json.dumps(data), encoding="utf-8")
+
+            paths = prepare_scenario(source, tokenizer_loader=lambda _: tok)
+            manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+            slots = manifest["cache_isolation_slots"]
+            self.assertEqual(slots["slot_tokens"], 8)
+            self.assertEqual(slots["slot_header_text"], "Session:")
+            self.assertEqual(slots["slot_footer_text"], "\n")
+
+            orig_rows = read_jsonl(paths.requests)
+            self.assertTrue(orig_rows[0]["question"].startswith("Session:"))
+            self.assertIn("\nQuestion", orig_rows[0]["question"])
+            orig_tokens = tok.encode(orig_rows[0]["question"])
+            # Natural corpus begins right after the 8-token semantic prefix slot.
+            self.assertEqual(orig_tokens[8:16], tok.encode(corpus_line))
+
+            r1_path = paths.manifest.parent / "runs" / "sem-r1" / "r1.jsonl"
+            r2_path = paths.manifest.parent / "runs" / "sem-r2" / "r2.jsonl"
+            warm_r1, meta_r1 = _build_block0_reroll_round(manifest, paths.manifest, "sem-r1", r1_path, tokenizer=tok)
+            warm_r2, _ = _build_block0_reroll_round(manifest, paths.manifest, "sem-r2", r2_path, tokenizer=tok)
+            self.assertEqual(meta_r1["slot_tokens"], 8)
+
+            r1_rows = read_jsonl(r1_path)
+            r2_rows = read_jsonl(r2_path)
+            for row_orig, row_r1, row_r2 in zip([tok.encode(r["question"]) for r in orig_rows], r1_rows, r2_rows):
+                t1 = tok.encode(row_r1["question"])
+                t2 = tok.encode(row_r2["question"])
+                self.assertEqual(len(t1), 64)
+                self.assertEqual(len(t2), 64)
+                self.assertTrue(row_r1["question"].startswith("Session:"))
+                self.assertTrue(row_r2["question"].startswith("Session:"))
+                self.assertEqual(t1[8:], row_orig[8:])
+                self.assertEqual(t2[8:], row_orig[8:])
+                self.assertNotEqual(t1[:16], row_orig[:16])
+                self.assertNotEqual(t1[:16], t2[:16])
+
+            # Warmup and formal requests preserve exact shared prefix length.
+            wt1 = tok.encode(warm_r1[0]["prompt"])
+            wt2 = tok.encode(warm_r2[0]["prompt"])
+            rt1 = tok.encode(r1_rows[0]["question"])
+            rt2 = tok.encode(r2_rows[0]["question"])
+            common1 = next((i for i, (a, b) in enumerate(zip(wt1, rt1)) if a != b), min(len(wt1), len(rt1)))
+            common2 = next((i for i, (a, b) in enumerate(zip(wt2, rt2)) if a != b), min(len(wt2), len(rt2)))
+            self.assertEqual(common1, common2)
+            self.assertGreaterEqual(common1, 16)
+
+    def test_legacy_full_block_slot_retries_on_boundary_merge_without_drift(self):
+        # Reproduce tc04_block0_reroll Round 2: ' "' (34) + '.' (46) merges into a single token (200).
+        class QuoteDotMergeTokenizer(ByteTokenizer):
+            def encode(self, text, add_special_tokens=False):
+                ids = super().encode(text, add_special_tokens=add_special_tokens)
+                out = []
+                idx = 0
+                while idx < len(ids):
+                    if idx + 1 < len(ids) and ids[idx] == ord('"') and ids[idx + 1] == ord("."):
+                        out.append(200)
+                        idx += 2
+                    else:
+                        out.append(ids[idx])
+                        idx += 1
+                return out
+
+        tok = QuoteDotMergeTokenizer()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            block_size = 4
+            # Construct a legacy manifest WITHOUT slot_tokens / header / footer.
+            safe_ids = [ord("a"), ord("b"), ord('"')]
+            safe_texts = [chr(tid) for tid in safe_ids]
+            orig_slot = [ord("a"), ord("b"), ord("a"), ord("b")]
+            orig_text = "".join(chr(tid) for tid in orig_slot)
+            shared_tail = ".xyz"  # starts with '.' so trailing '"' merges!
+            req0_tail = shared_tail + "1111"
+            req1_tail = shared_tail + "2222"
+            req2_tail = shared_tail + "3333"  # shared_prefix_tokens=0 item
+            warm_tail = shared_tail + "9999"
+
+            req_path = root / "test.requests.jsonl"
+            full_path = root / "test.full.jsonl"
+            manifest_path = root / "test.manifest.json"
+            req_rows = [
+                {"question": orig_text + req0_tail, "answer": "none"},
+                {"question": orig_text + req1_tail, "answer": "none"},
+                {"question": orig_text + req2_tail, "answer": "none"},
+            ]
+            full_rows = [
+                {
+                    "request_id": "req-0", "group_id": "group-0",
+                    "shared_prefix_tokens": 8, "actual_input_tokens": 12,
+                    "block0_char_len": len(orig_text),
+                },
+                {
+                    "request_id": "req-1", "group_id": "group-0",
+                    "shared_prefix_tokens": 8, "actual_input_tokens": 12,
+                    "block0_char_len": len(orig_text),
+                },
+                {
+                    "request_id": "req-2", "group_id": "group-0",
+                    "shared_prefix_tokens": 0, "actual_input_tokens": 12,
+                    "block0_char_len": len(orig_text),
+                },
+            ]
+            req_path.write_text("".join(json.dumps(r) + "\n" for r in req_rows), encoding="utf-8")
+            full_path.write_text("".join(json.dumps(r) + "\n" for r in full_rows), encoding="utf-8")
+            manifest = {
+                "artifacts": {
+                    "full": {"name": full_path.name},
+                    "requests": {"name": req_path.name},
+                },
+                "cache_isolation_slots": {
+                    "supported": True,
+                    "block_size": block_size,
+                    "safe_token_ids": safe_ids,
+                    "safe_token_texts": safe_texts,
+                    "group_block0": {
+                        "group-0": {"token_ids": orig_slot, "text": orig_text, "char_len": len(orig_text)},
+                    },
+                },
+                "warmup": {
+                    "plan": [
+                        {
+                            "request_id": "warmup:group-0:0", "group_id": "group-0", "dp_rank": 0,
+                            "prompt": orig_text + warm_tail,
+                            "input_tokens": 12, "shared_prefix_tokens": 8,
+                        },
+                        {
+                            "request_id": "warmup:zero:0", "group_id": "group-0", "dp_rank": 0,
+                            "prompt": orig_text + ".5555",
+                            "input_tokens": 9, "shared_prefix_tokens": 0,
+                            "block0_char_len": len(orig_text),
+                        },
+                    ],
+                },
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            # Also verify that even if anchor is absent and nonce 0 produces trailing '"',
+            # Layer-3 validator rejects it and retries with a new nonce!
+            out_path = root / "runs" / "merge-r1" / "out.jsonl"
+            warm_out, meta = _build_block0_reroll_round(manifest, manifest_path, "merge-r1", out_path, tokenizer=tok)
+            self.assertEqual(meta["slot_tokens"], block_size)
+            out_rows = read_jsonl(out_path)
+            for row, expected_len in zip(out_rows, (12, 12, 12)):
+                tokens = tok.encode(row["question"])
+                self.assertEqual(len(tokens), expected_len)
+                self.assertNotIn(200, tokens)
+            w_shared = tok.encode(warm_out[0]["prompt"])
+            r0 = tok.encode(out_rows[0]["question"])
+            r1 = tok.encode(out_rows[1]["question"])
+            self.assertEqual(len(w_shared), 12)
+            self.assertEqual(w_shared[:8], r0[:8])
+            self.assertEqual(r0[:8], r1[:8])
+            self.assertEqual(len(tok.encode(warm_out[1]["prompt"])), 9)
+            self.assertNotIn(200, tok.encode(warm_out[1]["prompt"]))
+
+            # Direct _next_reroll_block0 test: force validator failure on first candidate ending in '"'.
+            attempts = []
+            def reject_trailing_quote(cand_tokens, cand_text):
+                attempts.append(cand_text)
+                return len(tok.encode(cand_text + shared_tail)) == block_size + len(shared_tail) and len(attempts) >= 2
+
+            from ais_bench_prefix_cache.runtime import _next_reroll_block0
+            cand, cand_text = _next_reroll_block0(
+                safe_ids,
+                dict(zip(safe_ids, safe_texts)),
+                block_size,
+                "force-retry",
+                "k",
+                set(),
+                validator=reject_trailing_quote,
+            )
+            self.assertGreaterEqual(len(attempts), 2)
+            self.assertEqual(len(tok.encode(cand_text + shared_tail)), block_size + len(shared_tail))
+            self.assertEqual(tok.encode(cand_text + shared_tail)[:block_size], list(cand))
+
 
 class ProbeCacheSaltTest(unittest.TestCase):
     def _client(self, root: Path, dp_size: int = 2) -> VLLMClient:

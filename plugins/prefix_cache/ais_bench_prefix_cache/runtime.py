@@ -13,7 +13,7 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 from .artifacts import artifact_paths, read_jsonl, validate_artifacts, write_json, write_jsonl
@@ -32,7 +32,7 @@ from .metrics import (
     spec_decode_to_dict,
     summarize_kv_usage,
 )
-from .pipeline import prepare_scenario
+from .pipeline import _tokenizer_loader, prepare_scenario
 from .scenario import (
     Scenario,
     iter_metrics_endpoints,
@@ -844,27 +844,76 @@ _RUNTIME_WARNING_CODES = {
 }
 
 
+def _common_prefix_len(left: Sequence[int], right: Sequence[int]) -> int:
+    """Return the exact matching prefix token count between two token sequences."""
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[index] == right[index]:
+        index += 1
+    return index
+
+
+def _resolve_reroll_tokenizer(
+    scenario: Scenario,
+    tokenizer_loader: Callable[[Scenario], Any] | None = None,
+) -> Any | None:
+    """Load tokenizer for block0_reroll closed-loop verification when available."""
+    if tokenizer_loader is not None:
+        return tokenizer_loader(scenario)
+    try:
+        return _tokenizer_loader(scenario)
+    except Exception as exc:
+        logger.warning(
+            "[runtime] block0_reroll tokenizer unavailable (%s); skipping re-tokenization verification",
+            exc,
+        )
+        return None
+
+
 def _next_reroll_block0(
     safe_token_ids: list[int],
     id_to_text: dict[int, str],
-    block_size: int,
+    slot_tokens: int,
     round_id: str,
     key: str,
     used_blocks: set[tuple[int, ...]],
+    *,
+    header_tokens: Sequence[int] = (),
+    header_text: str = "",
+    footer_tokens: Sequence[int] = (),
+    footer_text: str = "",
+    anchor_tail_token: int | None = None,
+    validator: Callable[[tuple[int, ...], str], bool] | None = None,
 ) -> tuple[tuple[int, ...], str]:
-    """Deterministically generate a fresh Block-0 token tuple and decoded text."""
+    """Deterministically generate a fresh verified prefix-slot token tuple and text."""
+    body_len = slot_tokens - len(header_tokens) - len(footer_tokens)
+    if body_len < 1:
+        raise ArtifactValidationError(
+            f"invalid block0_reroll slot layout: slot_tokens={slot_tokens}, "
+            f"header={len(header_tokens)}, footer={len(footer_tokens)}"
+        )
+    header_tuple = tuple(int(tid) for tid in header_tokens)
+    footer_tuple = tuple(int(tid) for tid in footer_tokens)
     for nonce in range(4096):
         digest = hashlib.sha256(f"block0-reroll:{round_id}:{key}:{nonce}".encode("utf-8")).digest()
         pos = 0
         block_list: list[int] = []
-        for _ in range(block_size):
+        for _ in range(body_len):
             block_list.append(safe_token_ids[digest[pos] % len(safe_token_ids)])
             pos = (pos + 1) % len(digest)
-        candidate = tuple(block_list)
-        if candidate not in used_blocks:
-            used_blocks.add(candidate)
-            return candidate, "".join(id_to_text[token_id] for token_id in candidate)
-    raise RuntimeCapabilityError(f"unable to generate unique block0 reroll slot for {key}")
+        # Keep the prepare-verified trailing token on unframed/legacy slots first;
+        # release the anchor after 2048 attempts as a fallback for exotic merges.
+        if anchor_tail_token is not None and body_len >= 2 and nonce < 2048:
+            block_list[-1] = anchor_tail_token
+        candidate = header_tuple + tuple(block_list) + footer_tuple
+        if candidate in used_blocks:
+            continue
+        candidate_text = header_text + "".join(id_to_text[token_id] for token_id in block_list) + footer_text
+        if validator is not None and not validator(candidate, candidate_text):
+            continue
+        used_blocks.add(candidate)
+        return candidate, candidate_text
+    raise RuntimeCapabilityError(f"unable to generate unique verified block0 reroll slot for {key}")
 
 
 def _build_block0_reroll_round(
@@ -872,8 +921,17 @@ def _build_block0_reroll_round(
     manifest_path: Path,
     round_id: str,
     output_path: Path,
+    *,
+    tokenizer: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build per-round requests and warmup plan by equal-length Block-0 slot replacement."""
+    """Build per-round requests and warmup plan by equal-length prefix-slot replacement.
+
+    Supports both short semantic slots (``slot_tokens < block_size`` with
+    optional ``slot_header_*`` / ``slot_footer_*``) and legacy full-block
+    slots (``slot_tokens == block_size``). When ``tokenizer`` is provided,
+    every candidate slot is re-tokenized against real suffixes and warmup
+    prompts before acceptance, retrying with a new nonce on any boundary merge.
+    """
     slots = manifest.get("cache_isolation_slots")
     if not isinstance(slots, dict) or not slots.get("supported"):
         raise RuntimeCapabilityError(
@@ -881,6 +939,11 @@ def _build_block0_reroll_round(
             "re-run prepare with service.cache_isolation='auto' or 'block0_reroll'"
         )
     block_size = int(slots["block_size"])
+    slot_tokens = int(slots.get("slot_tokens", block_size))
+    header_tokens = tuple(int(value) for value in slots.get("slot_header_tokens", ()))
+    header_text = str(slots.get("slot_header_text", ""))
+    footer_tokens = tuple(int(value) for value in slots.get("slot_footer_tokens", ()))
+    footer_text = str(slots.get("slot_footer_text", ""))
     safe_token_ids = [int(value) for value in slots["safe_token_ids"]]
     safe_token_texts = [str(value) for value in slots["safe_token_texts"]]
     if len(safe_token_ids) < 2 or len(safe_token_ids) != len(safe_token_texts):
@@ -888,26 +951,17 @@ def _build_block0_reroll_round(
     id_to_text = dict(zip(safe_token_ids, safe_token_texts))
     group_block0: dict[str, dict[str, Any]] = slots["group_block0"]
 
-    used_blocks: set[tuple[int, ...]] = {
-        tuple(int(token_id) for token_id in spec["token_ids"])
-        for spec in group_block0.values()
-    }
-    group_new_text: dict[str, str] = {}
-    group_new_sha256: dict[str, str] = {}
-    for group in sorted(group_block0):
-        tokens, text = _next_reroll_block0(
-            safe_token_ids, id_to_text, block_size, round_id, f"group:{group}", used_blocks,
-        )
-        group_new_text[group] = text
-        group_new_sha256[group] = hashlib.sha256(bytes(str(list(tokens)), "utf-8")).hexdigest()
-
     base = manifest_path.parent
     full_rows = read_jsonl(base / manifest["artifacts"]["full"]["name"])
     request_rows = read_jsonl(base / manifest["artifacts"]["requests"]["name"])
     if len(full_rows) != len(request_rows):
         raise ArtifactValidationError("requests/full row count mismatch")
+    warmup_items = list(manifest.get("warmup", {}).get("plan", []))
 
-    rerolled_requests: list[dict[str, Any]] = []
+    # Validate all slot boundaries and collect deduplicated suffix windows up front.
+    group_tail_windows: dict[str, set[str]] = {}
+    group_rep_req: dict[str, tuple[str, int, str]] = {}
+    group_rep_warm: dict[str, tuple[str, int, str]] = {}
     for index, (req_row, full_row) in enumerate(zip(request_rows, full_rows)):
         char_len = full_row.get("block0_char_len")
         question = req_row["question"]
@@ -918,18 +972,11 @@ def _build_block0_reroll_round(
             orig_spec = group_block0[group_id]
             if char_len != int(orig_spec["char_len"]) or not question.startswith(orig_spec["text"]):
                 raise ArtifactValidationError(f"request row {index} block0 prefix mismatch for {group_id}")
-            new_prefix = group_new_text[group_id]
-        else:
-            _, new_prefix = _next_reroll_block0(
-                safe_token_ids, id_to_text, block_size, round_id, f"req:{full_row['request_id']}", used_blocks,
-            )
-        updated = dict(req_row)
-        updated["question"] = new_prefix + question[char_len:]
-        rerolled_requests.append(updated)
-
-    rerolled_warmup: list[dict[str, Any]] = []
-    for item in manifest.get("warmup", {}).get("plan", []):
-        updated_item = dict(item)
+            tail = question[char_len:]
+            group_tail_windows.setdefault(group_id, set()).add(tail[:256])
+            if group_id not in group_rep_req:
+                group_rep_req[group_id] = (tail, int(full_row["actual_input_tokens"]), question)
+    for item in warmup_items:
         prompt = item["prompt"]
         if int(item.get("shared_prefix_tokens", 0)) > 0:
             group_id = item["group_id"]
@@ -937,14 +984,199 @@ def _build_block0_reroll_round(
             orig_char_len = int(orig_spec["char_len"])
             if not prompt.startswith(orig_spec["text"]):
                 raise ArtifactValidationError(f"warmup item {item.get('request_id')} block0 mismatch for {group_id}")
-            new_prefix = group_new_text[group_id]
-            updated_item["prompt"] = new_prefix + prompt[orig_char_len:]
+            tail = prompt[orig_char_len:]
+            group_tail_windows.setdefault(group_id, set()).add(tail[:256])
+            if group_id not in group_rep_warm:
+                group_rep_warm[group_id] = (tail, int(item["input_tokens"]), prompt)
         else:
             char_len = item.get("block0_char_len")
             if isinstance(char_len, bool) or not isinstance(char_len, int) or char_len < 1 or char_len > len(prompt):
                 raise ArtifactValidationError(f"warmup item {item.get('request_id')} missing valid block0_char_len")
+
+    def _make_item_validator(
+        orig_prefix_text: str,
+        tail: str,
+        expected_len: int,
+    ) -> Callable[[tuple[int, ...], str], bool]:
+        assert tokenizer is not None
+        tail_win = tail[:256]
+        orig_win = tokenizer.encode(orig_prefix_text + tail_win, add_special_tokens=False)
+        check_full = len(orig_prefix_text) + len(tail) <= 65536
+
+        def _validate(cand_tokens: tuple[int, ...], cand_text: str) -> bool:
+            cand_list = list(cand_tokens)
+            if tokenizer.encode(cand_text, add_special_tokens=False) != cand_list:
+                return False
+            new_win = tokenizer.encode(cand_text + tail_win, add_special_tokens=False)
+            if new_win[:slot_tokens] != cand_list or new_win[slot_tokens:] != orig_win[slot_tokens:]:
+                return False
+            if check_full:
+                new_full = tokenizer.encode(cand_text + tail, add_special_tokens=False)
+                if len(new_full) != expected_len or new_full[:slot_tokens] != cand_list:
+                    return False
+            return True
+
+        return _validate
+
+    used_blocks: set[tuple[int, ...]] = {
+        tuple(int(token_id) for token_id in spec["token_ids"])
+        for spec in group_block0.values()
+    }
+    group_new_text: dict[str, str] = {}
+    group_new_sha256: dict[str, str] = {}
+    for group in sorted(group_block0):
+        orig_spec = group_block0[group]
+        orig_text = str(orig_spec["text"])
+        orig_ids = [int(tid) for tid in orig_spec.get("token_ids", ())]
+        anchor = (
+            orig_ids[-1]
+            if not footer_tokens and orig_ids and orig_ids[-1] in id_to_text
+            else None
+        )
+        group_validator: Callable[[tuple[int, ...], str], bool] | None = None
+        if tokenizer is not None:
+            win_expected = [
+                (tw, tokenizer.encode(orig_text + tw, add_special_tokens=False))
+                for tw in sorted(group_tail_windows.get(group, set()))
+            ]
+            rep_req = group_rep_req.get(group)
+            rep_warm = group_rep_warm.get(group)
+            orig_req_tokens = (
+                tokenizer.encode(rep_req[2], add_special_tokens=False)
+                if rep_req is not None
+                else None
+            )
+            orig_warm_tokens = (
+                tokenizer.encode(rep_warm[2], add_special_tokens=False)
+                if rep_warm is not None
+                else None
+            )
+            orig_common = (
+                _common_prefix_len(orig_warm_tokens, orig_req_tokens)
+                if orig_warm_tokens is not None and orig_req_tokens is not None
+                else None
+            )
+
+            def _make_group_validator(
+                win_items: list[tuple[str, list[int]]],
+                req_info: tuple[str, int, str] | None,
+                warm_info: tuple[str, int, str] | None,
+                expected_common: int | None,
+            ) -> Callable[[tuple[int, ...], str], bool]:
+                assert tokenizer is not None
+
+                def _validate(cand_tokens: tuple[int, ...], cand_text: str) -> bool:
+                    cand_list = list(cand_tokens)
+                    if tokenizer.encode(cand_text, add_special_tokens=False) != cand_list:
+                        return False
+                    for tw, orig_win in win_items:
+                        new_win = tokenizer.encode(cand_text + tw, add_special_tokens=False)
+                        if new_win[:slot_tokens] != cand_list or new_win[slot_tokens:] != orig_win[slot_tokens:]:
+                            return False
+                    new_req_tokens: list[int] | None = None
+                    if req_info is not None:
+                        new_req_tokens = tokenizer.encode(cand_text + req_info[0], add_special_tokens=False)
+                        if len(new_req_tokens) != req_info[1] or new_req_tokens[:slot_tokens] != cand_list:
+                            return False
+                    if warm_info is not None:
+                        new_warm_tokens = tokenizer.encode(cand_text + warm_info[0], add_special_tokens=False)
+                        if len(new_warm_tokens) != warm_info[1] or new_warm_tokens[:slot_tokens] != cand_list:
+                            return False
+                        if new_req_tokens is not None and expected_common is not None:
+                            if _common_prefix_len(new_warm_tokens, new_req_tokens) != expected_common:
+                                return False
+                    return True
+
+                return _validate
+
+            group_validator = _make_group_validator(win_expected, rep_req, rep_warm, orig_common)
+
+        tokens, text = _next_reroll_block0(
+            safe_token_ids,
+            id_to_text,
+            slot_tokens,
+            round_id,
+            f"group:{group}",
+            used_blocks,
+            header_tokens=header_tokens,
+            header_text=header_text,
+            footer_tokens=footer_tokens,
+            footer_text=footer_text,
+            anchor_tail_token=anchor,
+            validator=group_validator,
+        )
+        group_new_text[group] = text
+        group_new_sha256[group] = hashlib.sha256(bytes(str(list(tokens)), "utf-8")).hexdigest()
+
+    rerolled_requests: list[dict[str, Any]] = []
+    for req_row, full_row in zip(request_rows, full_rows):
+        char_len = int(full_row["block0_char_len"])
+        question = req_row["question"]
+        if int(full_row["shared_prefix_tokens"]) > 0:
+            new_prefix = group_new_text[full_row["group_id"]]
+        else:
+            tail = question[char_len:]
+            item_anchor = None
+            item_validator = None
+            if tokenizer is not None:
+                orig_prefix_text = question[:char_len]
+                if not footer_tokens:
+                    orig_prefix_ids = tokenizer.encode(orig_prefix_text, add_special_tokens=False)
+                    if orig_prefix_ids and orig_prefix_ids[-1] in id_to_text:
+                        item_anchor = orig_prefix_ids[-1]
+                item_validator = _make_item_validator(orig_prefix_text, tail, int(full_row["actual_input_tokens"]))
             _, new_prefix = _next_reroll_block0(
-                safe_token_ids, id_to_text, block_size, round_id, f"warm:{item['request_id']}", used_blocks,
+                safe_token_ids,
+                id_to_text,
+                slot_tokens,
+                round_id,
+                f"req:{full_row['request_id']}",
+                used_blocks,
+                header_tokens=header_tokens,
+                header_text=header_text,
+                footer_tokens=footer_tokens,
+                footer_text=footer_text,
+                anchor_tail_token=item_anchor,
+                validator=item_validator,
+            )
+        updated = dict(req_row)
+        updated["question"] = new_prefix + question[char_len:]
+        rerolled_requests.append(updated)
+
+    rerolled_warmup: list[dict[str, Any]] = []
+    for item in warmup_items:
+        updated_item = dict(item)
+        prompt = item["prompt"]
+        if int(item.get("shared_prefix_tokens", 0)) > 0:
+            orig_spec = group_block0[item["group_id"]]
+            orig_char_len = int(orig_spec["char_len"])
+            new_prefix = group_new_text[item["group_id"]]
+            updated_item["prompt"] = new_prefix + prompt[orig_char_len:]
+        else:
+            char_len = int(item["block0_char_len"])
+            tail = prompt[char_len:]
+            item_anchor = None
+            item_validator = None
+            if tokenizer is not None:
+                orig_prefix_text = prompt[:char_len]
+                if not footer_tokens:
+                    orig_prefix_ids = tokenizer.encode(orig_prefix_text, add_special_tokens=False)
+                    if orig_prefix_ids and orig_prefix_ids[-1] in id_to_text:
+                        item_anchor = orig_prefix_ids[-1]
+                item_validator = _make_item_validator(orig_prefix_text, tail, int(item["input_tokens"]))
+            _, new_prefix = _next_reroll_block0(
+                safe_token_ids,
+                id_to_text,
+                slot_tokens,
+                round_id,
+                f"warm:{item['request_id']}",
+                used_blocks,
+                header_tokens=header_tokens,
+                header_text=header_text,
+                footer_tokens=footer_tokens,
+                footer_text=footer_text,
+                anchor_tail_token=item_anchor,
+                validator=item_validator,
             )
             updated_item["prompt"] = new_prefix + prompt[char_len:]
         rerolled_warmup.append(updated_item)
@@ -953,6 +1185,7 @@ def _build_block0_reroll_round(
     return rerolled_warmup, {
         "runtime_requests_path": str(output_path),
         "group_block0_sha256": group_new_sha256,
+        "slot_tokens": slot_tokens,
     }
 
 
@@ -963,6 +1196,7 @@ def run_scenario(
     execution_timestamp: str | None = None,
     progress=None,
     round_id: str | None = None,
+    tokenizer_loader: Callable[[Scenario], Any] | None = None,
 ) -> dict[str, Any]:
     """执行一次完整的前缀缓存基准测试（precheck→reset→warmup→正式跑→对比）。
 
@@ -1077,8 +1311,10 @@ def run_scenario(
         isolation_info["effective"] = "none"
     elif configured_isolation == "block0_reroll":
         runtime_requests_path = round_dir / f"{scenario.run_id}.runtime_requests.jsonl"
+        reroll_tokenizer = _resolve_reroll_tokenizer(scenario, tokenizer_loader)
         warmup_plan, reroll_meta = _build_block0_reroll_round(
             manifest, manifest_path, active_round_id, runtime_requests_path,
+            tokenizer=reroll_tokenizer,
         )
         runtime["phases"].append("isolation:block0_reroll")
         isolation_info["effective"] = "block0_reroll"
@@ -1108,8 +1344,10 @@ def run_scenario(
                     "block0_reroll slots; re-run prepare with service.cache_isolation='auto' or 'block0_reroll'"
                 )
             runtime_requests_path = round_dir / f"{scenario.run_id}.runtime_requests.jsonl"
+            reroll_tokenizer = _resolve_reroll_tokenizer(scenario, tokenizer_loader)
             warmup_plan, reroll_meta = _build_block0_reroll_round(
                 manifest, manifest_path, active_round_id, runtime_requests_path,
+                tokenizer=reroll_tokenizer,
             )
             warnings.append({
                 "code": "CACHE_ISOLATION_FALLBACK",

@@ -26,12 +26,14 @@ from .generation import (
     build_input_lengths,
     build_output_lengths,
     build_prompt,
+    build_semantic_slot_frame,
     build_unique_seed,
     build_unique_seed_tokens,
     find_boundary_safe_token_ids,
     find_pairwise_safe_token_ids,
     load_gsm8k,
     order_indices,
+    resolve_block0_slot_tokens,
     select_gsm8k,
     simulate_theory,
     solve_prefix_lengths,
@@ -343,13 +345,20 @@ def _source_case_tokens_by_group(
                 f"cannot locate source case {line_index} for {group} suffix"
             )
         token_ids = tuple(tokenizer.encode(record.question, add_special_tokens=False))
-        overlap = min(len(prefix.token_ids), len(token_ids))
-        if overlap > block0_reserved_tokens and (
-            prefix.token_ids[block0_reserved_tokens:overlap] != token_ids[block0_reserved_tokens:overlap]
-        ):
-            raise ArtifactValidationError(
-                f"canonical prefix for {group} does not start with source case {line_index}"
-            )
+        if block0_reserved_tokens > 0:
+            body_len = min(len(prefix.token_ids) - block0_reserved_tokens, len(token_ids))
+            if body_len > 0 and (
+                prefix.token_ids[block0_reserved_tokens:block0_reserved_tokens + body_len] != token_ids[:body_len]
+            ):
+                raise ArtifactValidationError(
+                    f"canonical prefix for {group} does not start with source case {line_index}"
+                )
+        else:
+            overlap = min(len(prefix.token_ids), len(token_ids))
+            if prefix.token_ids[:overlap] != token_ids[:overlap]:
+                raise ArtifactValidationError(
+                    f"canonical prefix for {group} does not start with source case {line_index}"
+                )
         result[group] = token_ids
         logger.info(
             "[prepare] source_case_tokens group=%s line_index=%d tokens=%d",
@@ -377,6 +386,7 @@ def _generate_request_plans(
     source_case_tokens: dict[str, tuple[int, ...]] | None = None,
     *,
     block_size: int = 0,
+    slot_tokens: int = 0,
     reserve_block0_slot: bool = False,
 ) -> tuple[list[RequestPlan], CorpusTokenCache]:
     """Construct every prompt and its immutable request plan."""
@@ -415,7 +425,8 @@ def _generate_request_plans(
         if reserve_block0_slot:
             if len(tokens) < block_size:
                 raise ArtifactValidationError(f"prompt {request_id} is shorter than block_size {block_size}")
-            block0_text = tokenizer.decode(tokens[:block_size], skip_special_tokens=False)
+            eff_slot = slot_tokens or block_size
+            block0_text = tokenizer.decode(tokens[:eff_slot], skip_special_tokens=False)
             if not text.startswith(block0_text):
                 raise ArtifactValidationError(f"prompt text does not preserve block0 boundary for {request_id}")
             block0_char_len = len(block0_text)
@@ -472,6 +483,7 @@ def _build_warmup_plan(
     *,
     reserve_block0_slot: bool = False,
     block_size: int = 0,
+    slot_tokens: int = 0,
 ) -> list[dict[str, Any]]:
     """Build one non-statistical warmup request for every group and DP rank.
 
@@ -524,7 +536,8 @@ def _build_warmup_plan(
             if reserve_block0_slot:
                 if len(tokens) < block_size:
                     raise ArtifactValidationError(f"warmup prompt {request_id} is shorter than block_size {block_size}")
-                block0_text = tokenizer.decode(tokens[:block_size], skip_special_tokens=False)
+                eff_slot = slot_tokens or block_size
+                block0_text = tokenizer.decode(tokens[:eff_slot], skip_special_tokens=False)
                 if not prompt.startswith(block0_text):
                     raise ArtifactValidationError(f"warmup prompt text does not preserve block0 boundary for {request_id}")
                 warmup_item["block0_char_len"] = len(block0_text)
@@ -827,7 +840,13 @@ def prepare_scenario(
     logger.info("[prepare] tokenizer=%s vocab_size=%d", f"{tokenizer.__class__.__module__}.{tokenizer.__class__.__qualname__}", len(tokenizer))
     safe_ids = find_boundary_safe_token_ids(tokenizer, max(2, min(64, len(tokenizer))))
     reserve_block0_slot = scenario.cache_isolation in {"auto", "block0_reroll"}
+    slot_tokens = resolve_block0_slot_tokens(scenario.block_size) if reserve_block0_slot else 0
     slot_safe_ids = find_pairwise_safe_token_ids(tokenizer, safe_ids) if reserve_block0_slot else safe_ids
+    slot_frame = (
+        build_semantic_slot_frame(tokenizer, slot_safe_ids, slot_tokens)
+        if reserve_block0_slot
+        else None
+    )
     canonical = build_canonical_prefixes(
         tokenizer, group_sources, max_by_group, scenario.block_size,
         prefix_lengths={group: sorted(lengths) for group, lengths in prefix_lengths.items()},
@@ -841,12 +860,12 @@ def prepare_scenario(
             tokenizer,
             canonical,
             group_pools,
-            block0_reserved_tokens=scenario.block_size if reserve_block0_slot else 0,
+            block0_reserved_tokens=slot_tokens,
         )
         if corpus_cfg.get("suffix_mode") == "source_tail"
         else None
     )
-    logger.info("[prepare] safe_ids count=%d safe_ids=%s reserve_block0_slot=%s", len(safe_ids), safe_ids, reserve_block0_slot)
+    logger.info("[prepare] safe_ids count=%d safe_ids=%s reserve_block0_slot=%s slot_tokens=%d", len(safe_ids), safe_ids, reserve_block0_slot, slot_tokens)
     # 阶段7：为每条请求生成唯一 seed，再按 shared_prefix + seed + 自然后缀拼 prompt。
     request_ids, request_random_seeds, seeds = _build_request_seed_material(
         tokenizer, slot_safe_ids, count, seed_length, seed,
@@ -856,6 +875,7 @@ def prepare_scenario(
         input_lengths, output_lengths, request_ids, request_random_seeds,
         seeds, slot_safe_ids, seed_length, progress, source_case_tokens,
         block_size=scenario.block_size,
+        slot_tokens=slot_tokens,
         reserve_block0_slot=reserve_block0_slot,
     )
     warm_watermarks = max_by_group if scenario.cache_mode == "warmup" else None
@@ -895,26 +915,32 @@ def prepare_scenario(
         input_lengths, groups, group_pools,
         reserve_block0_slot=reserve_block0_slot,
         block_size=scenario.block_size,
+        slot_tokens=slot_tokens,
     )
     cache_isolation_slots = (
         {
             "supported": True,
             "block_size": scenario.block_size,
-            "safe_token_ids": list(slot_safe_ids),
+            "slot_tokens": slot_tokens,
+            "slot_header_text": slot_frame["header_text"],
+            "slot_header_tokens": list(slot_frame["header_tokens"]),
+            "slot_footer_text": slot_frame["footer_text"],
+            "slot_footer_tokens": list(slot_frame["footer_tokens"]),
+            "safe_token_ids": list(slot_frame["body_safe_ids"]),
             "safe_token_texts": [
                 tokenizer.decode([token_id], skip_special_tokens=False)
-                for token_id in slot_safe_ids
+                for token_id in slot_frame["body_safe_ids"]
             ],
             "group_block0": {
                 group: {
-                    "token_ids": list(item.token_ids[:scenario.block_size]),
-                    "text": tokenizer.decode(item.token_ids[:scenario.block_size], skip_special_tokens=False),
-                    "char_len": len(tokenizer.decode(item.token_ids[:scenario.block_size], skip_special_tokens=False)),
+                    "token_ids": list(item.token_ids[:slot_tokens]),
+                    "text": tokenizer.decode(item.token_ids[:slot_tokens], skip_special_tokens=False),
+                    "char_len": len(tokenizer.decode(item.token_ids[:slot_tokens], skip_special_tokens=False)),
                 }
                 for group, item in canonical.items()
             },
         }
-        if reserve_block0_slot
+        if reserve_block0_slot and slot_frame is not None
         else None
     )
     # 阶段10：生成告警（目标不可达 / 命中率偏差）并写 analysis.json。
