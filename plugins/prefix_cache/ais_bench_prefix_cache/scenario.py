@@ -21,7 +21,7 @@ _ALLOWED = {
     "requests.input_length": {"mode", "value", "values", "ranges", "min", "max", "mean", "std", "path"},
     "requests.output_length": {"mode", "value", "min", "max", "mean", "std", "path"},
     "output": {"output_key"},
-    "prefix_cache": {"mode", "target_hit_rate", "seed_blocks", "minimum_non_shared_length", "groups", "order"},
+    "prefix_cache": {"mode", "target_hit_rate", "seed_blocks", "minimum_non_shared_length", "warmup_all_boundaries", "groups", "order"},
     "prefix_cache.groups": {"count", "assignment", "overrides"},
     "prefix_cache.groups.assignment": {"mode", "exponent", "weights"},
     "prefix_cache.order": {"strategy"},
@@ -372,6 +372,9 @@ def _validate_prefix_cache_settings(
         pc.get("minimum_non_shared_length", seed_tokens),
         "prefix_cache.minimum_non_shared_length",
     )
+    pc.setdefault("warmup_all_boundaries", False)
+    if not isinstance(pc["warmup_all_boundaries"], bool):
+        raise ScenarioValidationError("prefix_cache.warmup_all_boundaries must be a boolean")
     if pc["minimum_non_shared_length"] < seed_tokens:
         raise ScenarioValidationError(
             f"prefix_cache.minimum_non_shared_length must be at least seed length {seed_tokens}"
@@ -426,9 +429,10 @@ def _validate_prefix_cache_settings(
             )
     # 100% 整 prompt 缓存模式：无 seed、无自然后缀，所有请求共享同一个
     # 整块对齐的 prompt。输入长度固定即可；vLLM 对恰好整块结束的 prompt
-    # 不缓存最后一个完整块（L=4096、B=128 时实测只有 31/32 命中），因此
-    # 推荐使用 N*block_size + 1 的形式：最后一个完整块可被缓存，唯一未
-    # 命中的是 1 token 的不完整尾块，理论命中率 floor((L-1)/B)*B/L ≈ 99.98%。
+    # 不缓存最后一个完整块（L=4096、B=128 时实测只有 31/32 命中）：单引擎
+    # 推荐 N*block_size + 1，PD 分离因 P 端固定截断 1 个 token 推荐
+    # N*block_size + 2。插件 warmup 现统一使用 shared_prefix + 2
+    # （block_size <= 2 时为 +1），同时兼容单引擎、PD 分离与 Mamba 混合模型。
     full_prompt_shared = pc["seed_blocks"] == 0 and pc["minimum_non_shared_length"] == 0
     if full_prompt_shared and target == 1.0:
         if input_cfg.get("mode") != "fixed":

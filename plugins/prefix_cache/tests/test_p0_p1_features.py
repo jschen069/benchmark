@@ -1669,5 +1669,168 @@ class PDRoleSeparationAndBypassProxyTest(unittest.TestCase):
             self.assertEqual(mm_mock.call_args.kwargs["block_size"], 640)
 
 
+class WarmupAlignmentAndBoundariesTest(unittest.TestCase):
+    def test_warmup_all_boundaries_default_and_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = write_case(Path(folder))
+            self.assertIs(load_scenario(source).section("prefix_cache")["warmup_all_boundaries"], False)
+
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["prefix_cache"]["warmup_all_boundaries"] = "yes"
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ScenarioValidationError, "warmup_all_boundaries"):
+                load_scenario(source)
+
+    def test_unified_p_plus_2_warmup_for_normal_100pct_and_small_block(self):
+        from ais_bench_prefix_cache.pipeline import prepare_scenario
+        from tests.test_unicode_boundaries import ByteTokenizer
+
+        tok = ByteTokenizer()
+        # 1. Normal 60% mode (block_size=16, input_length=64, seed_blocks=1 -> p=32 -> warmup=34).
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "gsm.jsonl").write_text(
+                "".join(json.dumps({"question": f"case {i} arithmetic question text " * 4}) + "\n" for i in range(4)),
+                encoding="utf-8",
+            )
+            source = write_case(root, mode="warmup")
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["tokenizer"]["block_size"] = 16
+            raw["service"]["dp_size"] = 1
+            raw["requests"]["count"] = 4
+            raw["requests"]["input_length"] = {"mode": "fixed", "value": 64}
+            raw["requests"]["output_length"] = {"mode": "fixed", "value": 8}
+            raw["prefix_cache"]["groups"]["count"] = 1
+            raw["prefix_cache"]["seed_blocks"] = 1
+            raw["prefix_cache"]["minimum_non_shared_length"] = 16
+            raw["prefix_cache"]["target_hit_rate"] = 0.5
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            paths = prepare_scenario(source, tokenizer_loader=lambda _: tok)
+            manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+            warm = manifest["warmup"]["plan"][0]
+            self.assertEqual(warm["shared_prefix_tokens"], 32)
+            self.assertEqual(warm["input_tokens"], 34)
+            self.assertEqual(len(tok.encode(warm["prompt"])), 34)
+            self.assertNotIn("boundary_steps", warm)
+
+        # 2. 100% full-prompt mode (seed_blocks=0, minimum_non_shared_length=0, block_size=16, input=66 -> p=64 -> warmup=66).
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "gsm.jsonl").write_text(
+                "".join(json.dumps({"question": f"full shared case {i} " * 6}) + "\n" for i in range(4)),
+                encoding="utf-8",
+            )
+            source = write_case(root, mode="warmup")
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["tokenizer"]["block_size"] = 16
+            raw["service"]["dp_size"] = 1
+            raw["requests"]["count"] = 4
+            raw["requests"]["input_length"] = {"mode": "fixed", "value": 66}
+            raw["requests"]["output_length"] = {"mode": "fixed", "value": 8}
+            raw["prefix_cache"]["groups"]["count"] = 1
+            raw["prefix_cache"]["seed_blocks"] = 0
+            raw["prefix_cache"]["minimum_non_shared_length"] = 0
+            raw["prefix_cache"]["target_hit_rate"] = 1.0
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            paths = prepare_scenario(source, tokenizer_loader=lambda _: tok)
+            manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+            warm = manifest["warmup"]["plan"][0]
+            self.assertEqual(warm["shared_prefix_tokens"], 64)
+            self.assertEqual(warm["input_tokens"], 66)
+            self.assertEqual(len(tok.encode(warm["prompt"])), 66)
+
+        # 3. Small block_size=2 falls back to p + 1 (not p + 2).
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "gsm.jsonl").write_text(
+                "".join(json.dumps({"question": f"tiny block {i} text"}) + "\n" for i in range(4)),
+                encoding="utf-8",
+            )
+            source = write_case(root, mode="warmup")
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["tokenizer"]["block_size"] = 2
+            raw["service"]["dp_size"] = 1
+            raw["requests"]["count"] = 4
+            raw["requests"]["input_length"] = {"mode": "fixed", "value": 8}
+            raw["requests"]["output_length"] = {"mode": "fixed", "value": 2}
+            raw["prefix_cache"]["groups"]["count"] = 1
+            raw["prefix_cache"]["seed_blocks"] = 1
+            raw["prefix_cache"]["minimum_non_shared_length"] = 2
+            raw["prefix_cache"]["target_hit_rate"] = 0.5
+            source.write_text(json.dumps(raw), encoding="utf-8")
+            paths = prepare_scenario(source, tokenizer_loader=lambda _: tok)
+            manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+            warm = manifest["warmup"]["plan"][0]
+            self.assertEqual(warm["input_tokens"], warm["shared_prefix_tokens"] + 1)
+            self.assertEqual(len(tok.encode(warm["prompt"])), warm["input_tokens"])
+
+    def test_warmup_all_boundaries_staircase_compact_and_block0_reroll(self):
+        from ais_bench_prefix_cache.pipeline import prepare_scenario
+        from ais_bench_prefix_cache.runtime import _build_block0_reroll_round
+        from tests.test_unicode_boundaries import ByteTokenizer
+
+        tok = ByteTokenizer()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "gsm.jsonl").write_text(
+                "".join(json.dumps({"question": f"variable length sample {i} arithmetic text " * 5}) + "\n" for i in range(6)),
+                encoding="utf-8",
+            )
+            source = write_case(root, mode="warmup")
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            raw["tokenizer"]["block_size"] = 16
+            raw["service"]["dp_size"] = 1
+            raw["service"]["cache_isolation"] = "block0_reroll"
+            raw["requests"]["count"] = 3
+            raw["requests"]["input_length"] = {"mode": "explicit", "values": [32, 48, 64]}
+            raw["requests"]["output_length"] = {"mode": "fixed", "value": 4}
+            raw["prefix_cache"]["groups"]["count"] = 1
+            raw["prefix_cache"]["seed_blocks"] = 1
+            raw["prefix_cache"]["minimum_non_shared_length"] = 16
+            raw["prefix_cache"]["target_hit_rate"] = 0.7
+            raw["prefix_cache"]["warmup_all_boundaries"] = True
+            source.write_text(json.dumps(raw), encoding="utf-8")
+
+            paths = prepare_scenario(source, tokenizer_loader=lambda _: tok)
+            manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+            warm = manifest["warmup"]["plan"][0]
+            steps = warm.get("boundary_steps")
+            self.assertTrue(steps)
+            self.assertEqual([s["shared_prefix_tokens"] for s in steps], sorted(s["shared_prefix_tokens"] for s in steps))
+            self.assertTrue(all("prompt" not in s for s in steps))
+            self.assertEqual(warm["input_tokens"], warm["shared_prefix_tokens"] + 2)
+
+            # Dispatch verifies ascending staircase order with cache_salt forwarded.
+            sent: list[tuple[int, str | None]] = []
+            client = VLLMClient(load_scenario(source))
+
+            def fake_send(prompt, max_tokens, dp_rank=None, *, cache_salt=None):
+                sent.append((len(tok.encode(prompt)), cache_salt))
+                return {}
+
+            with patch.object(client, "_send_text_request", side_effect=fake_send):
+                res = client.warm_every_group_rank(manifest["warmup"]["plan"], cache_salt="salt-1")
+            expected_lens = [s["input_tokens"] for s in steps] + [warm["input_tokens"]]
+            self.assertEqual([length for length, _ in sent], expected_lens)
+            self.assertTrue(all(salt == "salt-1" for _, salt in sent))
+            self.assertEqual(res[0]["boundary_steps_sent"], len(steps) + 1)
+
+            # Rerolled warmup shifts prefix_char_len accurately for every boundary step.
+            out_path = paths.manifest.parent / "runs" / "stair-r1" / "out.jsonl"
+            rerolled_warm, _ = _build_block0_reroll_round(
+                manifest, paths.manifest, "stair-r1", out_path, tokenizer=tok,
+            )
+            rw = rerolled_warm[0]
+            req0_tokens = tok.encode(json.loads(out_path.read_text(encoding="utf-8").splitlines()[0])["question"])
+            for step in rw["boundary_steps"]:
+                step_prompt = rw["prompt"][:step["prefix_char_len"]] + step["tail_text"]
+                step_tokens = tok.encode(step_prompt)
+                p = step["shared_prefix_tokens"]
+                self.assertEqual(len(step_tokens), p + 2)
+                self.assertEqual(step_tokens[:p], tok.encode(rw["prompt"])[:p])
+                if p <= len(req0_tokens):
+                    self.assertEqual(step_tokens[:16], req0_tokens[:16])
+
+
 if __name__ == "__main__":
     unittest.main()

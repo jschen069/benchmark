@@ -369,7 +369,9 @@ seed token 数 = seed_blocks × tokenizer.block_size
 
 seed 位于公共前缀和自然后缀之间，所有正式请求全局唯一，防止请求在公共前缀之后继续意外共享。输入长度必须能容纳 seed。
 
-当 `seed_blocks=0` 且 `minimum_non_shared_length=0` 时进入无 seed 整 prompt 共享模式（所有请求共享同一条完整 prompt，不插入差异化 seed）；若同时配置 `target_hit_rate=1.0`，要求 `requests.input_length.mode="fixed"` 且 `value > block_size`，且不支持 `prefix_cache.groups.overrides`。由于 vLLM 对恰好整块结束的 prompt 不缓存最后一个完整块，推荐使用 `N × block_size + 1`（仅保留 1 token 的不完整尾块），使最后一个完整块可被缓存。
+当 `seed_blocks=0` 且 `minimum_non_shared_length=0` 时进入无 seed 整 prompt 共享模式（所有请求共享同一条完整 prompt，不插入差异化 seed）；若同时配置 `target_hit_rate=1.0`，要求 `requests.input_length.mode="fixed"` 且 `value > block_size`，且不支持 `prefix_cache.groups.overrides`。由于 vLLM 对恰好整块结束的 prompt 不缓存最后一个完整块，单引擎推荐使用 `N × block_size + 1`，PD 分离（P 端固定截断 1 个 token）推荐使用 `N × block_size + 2`。插件 warmup 现统一使用 `shared_prefix + 2`（`block_size <= 2` 时为 `+1`），同时支持单引擎、PD 分离、100% 模式与 Mamba/KDA 混合模型。
+
+`prefix_cache.warmup_all_boundaries`（默认 `false`）：控制 `warmup` 模式下是否对组内每个不同的 `shared_prefix_tokens > 0` 边界按升序发送阶梯式短预热（`p + 2`，以紧凑元数据 `boundary_steps` 写入 Manifest，不重复存储全文）。仅在 Mamba/GDN/KDA 混合模型、少量离散前缀档位且显存充裕时建议设为 `true`；高并发大跨度连续变长场景建议保持 `false`，以免占用过多 Mamba state 槽位诱发 LRU 退化。
 
 插件在加载 Scenario 时就会检查 fixed/explicit/range/truncated_normal/CSV 输入长度的最小值是否能容纳非共享区；不足时会在生成数据前直接报配置错误。
 

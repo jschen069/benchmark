@@ -642,6 +642,26 @@ class VLLMClient:
         for item in sorted(plan, key=lambda value: (value["group_id"], value["dp_rank"])):
             started = time.perf_counter()
             rank = int(item["dp_rank"]) if self.scenario.dp_size > 1 else None
+            max_tokens = int(item.get("max_tokens", 1))
+            steps = sorted(
+                item.get("boundary_steps") or (),
+                key=lambda step: int(step["shared_prefix_tokens"]),
+            )
+            for step in steps:
+                step_prompt = item["prompt"][:int(step["prefix_char_len"])] + str(step["tail_text"])
+                logger.info(
+                    "[runtime] phase=warmup boundary_step group_id=%s dp_rank=%s routed_rank=%s input_tokens=%s shared_prefix_tokens=%s max_tokens=%s",
+                    item["group_id"],
+                    item["dp_rank"],
+                    rank,
+                    step.get("input_tokens"),
+                    step.get("shared_prefix_tokens"),
+                    max_tokens,
+                )
+                if cache_salt is not None:
+                    self._send_text_request(step_prompt, max_tokens, rank, cache_salt=cache_salt)
+                else:
+                    self._send_text_request(step_prompt, max_tokens, rank)
             logger.info(
                 "[runtime] phase=warmup request_start group_id=%s dp_rank=%s routed_rank=%s input_tokens=%s shared_prefix_tokens=%s max_tokens=%s",
                 item["group_id"],
@@ -649,18 +669,25 @@ class VLLMClient:
                 rank,
                 item.get("input_tokens"),
                 item.get("shared_prefix_tokens"),
-                item.get("max_tokens", 1),
+                max_tokens,
             )
             if cache_salt is not None:
                 self._send_text_request(
                     item["prompt"],
-                    int(item.get("max_tokens", 1)),
+                    max_tokens,
                     rank,
                     cache_salt=cache_salt,
                 )
             else:
-                self._send_text_request(item["prompt"], int(item.get("max_tokens", 1)), rank)
-            result = {"group_id": item["group_id"], "dp_rank": item["dp_rank"], "success": True, "elapsed_seconds": time.perf_counter() - started}
+                self._send_text_request(item["prompt"], max_tokens, rank)
+            result: dict[str, Any] = {
+                "group_id": item["group_id"],
+                "dp_rank": item["dp_rank"],
+                "success": True,
+                "elapsed_seconds": time.perf_counter() - started,
+            }
+            if steps:
+                result["boundary_steps_sent"] = len(steps) + 1
             results.append(result)
             logger.info("[runtime] phase=warmup request_complete result=%s", result)
         logger.info("[runtime] phase=warmup complete succeeded=%d", len(results))
@@ -1151,7 +1178,16 @@ def _build_block0_reroll_round(
             orig_spec = group_block0[item["group_id"]]
             orig_char_len = int(orig_spec["char_len"])
             new_prefix = group_new_text[item["group_id"]]
+            char_delta = len(new_prefix) - orig_char_len
             updated_item["prompt"] = new_prefix + prompt[orig_char_len:]
+            if updated_item.get("boundary_steps"):
+                updated_item["boundary_steps"] = [
+                    {
+                        **step,
+                        "prefix_char_len": int(step["prefix_char_len"]) + char_delta,
+                    }
+                    for step in updated_item["boundary_steps"]
+                ]
         else:
             char_len = int(item["block0_char_len"])
             tail = prompt[char_len:]

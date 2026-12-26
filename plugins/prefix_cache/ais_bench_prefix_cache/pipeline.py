@@ -481,47 +481,70 @@ def _build_warmup_plan(
     groups: list[str],
     group_pools: dict[str, list[Any]],
     *,
+    prefix_lengths: dict[str, set[int]] | None = None,
     reserve_block0_slot: bool = False,
     block_size: int = 0,
     slot_tokens: int = 0,
 ) -> list[dict[str, Any]]:
-    """Build one non-statistical warmup request for every group and DP rank.
+    """Build aligned non-statistical warmup requests for every group and DP rank.
 
-    Warmup uses the same total token length as the longest formal request of the
-    group (shared prefix + seed + natural suffix), not just the shared prefix.
-    This matters for vLLM's last-block rule: a prompt that ends exactly on a
-    block boundary does not cache its last complete block.  Keeping the natural
-    suffix in warmup makes the last shared block non-terminal, so it is cached.
+    Every warmup request targets ``shared_prefix + tail_len`` where
+    ``tail_len = 2`` for ``block_size >= 3`` (and ``1`` when ``block_size <= 2``).
+    Keeping 2 trailing tokens avoids vLLM's last-block exclusion rule on both
+    single-engine deployments and PD-disaggregated Prefill nodes (which trim
+    1 trailing token), while staying strictly inside ``(p, p + block_size)`` so
+    Mamba / Gated DeltaNet / KDA recurrent-state checkpoints land exactly on
+    ``p``.  This unifies 100% full-prompt mode and normal 0%–99% modes.
+
+    When ``prefix_cache.warmup_all_boundaries`` is enabled, intermediate
+    distinct ``shared_prefix_tokens > 0`` boundaries in the same group are
+    stored as compact ``boundary_steps`` metadata (without duplicating full
+    prompts in the manifest) and dispatched in ascending staircase order at run
+    time.
     """
     if scenario.cache_mode != "warmup":
         return []
 
-    warm_ids = [
-        f"warmup:{group}:{rank}"
-        for group in sorted(canonical)
-        for rank in range(scenario.dp_size)
-    ]
-    logger.info("[prepare] warmup requests=%d request_id_preview=%s (first 5)", len(warm_ids), warm_ids[:5])
-    warm_seeds = build_unique_seed_tokens(
-        safe_ids, warm_ids, seed_length, seed + 6, tokenizer,
+    eff_block_size = block_size or scenario.block_size
+    tail_len = 2 if eff_block_size >= 3 else 1
+    warmup_all_boundaries = bool(
+        scenario.section("prefix_cache").get("warmup_all_boundaries", False)
     )
-    logger.info("[prepare] warmup seed_count=%d seed_preview=%s (first 8 tokens of first 5 requests)", len(warm_seeds), {key: warm_seeds[key][:8] for key in warm_ids[:5]})
-    group_targets = {
-        group: max(
-            (length for index, length in enumerate(input_lengths) if groups[index] == group),
-            default=max_by_group[group] + seed_length,
-        )
-        for group in canonical
-    }
+    used_warm_seeds: set[tuple[int, ...]] = set()
+    warm_seeds: dict[str, tuple[int, ...]] = {}
     warmup_plan: list[dict[str, Any]] = []
     for group in sorted(canonical):
+        max_p = max_by_group[group]
+        if max_p > 0:
+            warm_seed_len = tail_len
+            target_tokens = max_p + tail_len
+        else:
+            warm_seed_len = (
+                max(eff_block_size, seed_length)
+                if (reserve_block0_slot or seed_length > 0)
+                else tail_len
+            )
+            target_tokens = warm_seed_len
+        distinct_boundaries = (
+            sorted(
+                p
+                for p in (prefix_lengths.get(group, {max_p}) if prefix_lengths else {max_p})
+                if p > 0
+            )
+            if warmup_all_boundaries and max_p > 0
+            else []
+        )
         for rank in range(scenario.dp_size):
             request_id = f"warmup:{group}:{rank}"
-            target_tokens = max(group_targets[group], max_by_group[group] + seed_length)
+            warm_seed = build_unique_seed(
+                tokenizer, safe_ids, request_id, warm_seed_len, seed + 6, used_warm_seeds,
+            )
+            used_warm_seeds.add(warm_seed)
+            warm_seeds[request_id] = warm_seed
             prompt, tokens, _, _ = _build_prompt_with_seed_retry(
-                tokenizer, canonical[group], max_by_group[group], warm_seeds,
-                request_id, group_pools[group], target_tokens,
-                safe_ids, seed_length, seed + 6,
+                tokenizer, canonical[group], max_p, warm_seeds,
+                request_id, [], target_tokens,
+                safe_ids, warm_seed_len, seed + 6,
             )
             warmup_item: dict[str, Any] = {
                 "request_id": request_id,
@@ -529,22 +552,51 @@ def _build_warmup_plan(
                 "dp_rank": rank,
                 "prompt": prompt,
                 "input_tokens": len(tokens),
-                "shared_prefix_tokens": max_by_group[group],
+                "shared_prefix_tokens": max_p,
                 "max_tokens": 1,
                 "included_in_formal_statistics": False,
             }
             if reserve_block0_slot:
-                if len(tokens) < block_size:
-                    raise ArtifactValidationError(f"warmup prompt {request_id} is shorter than block_size {block_size}")
-                eff_slot = slot_tokens or block_size
+                if len(tokens) < eff_block_size:
+                    raise ArtifactValidationError(f"warmup prompt {request_id} is shorter than block_size {eff_block_size}")
+                eff_slot = slot_tokens or eff_block_size
                 block0_text = tokenizer.decode(tokens[:eff_slot], skip_special_tokens=False)
                 if not prompt.startswith(block0_text):
                     raise ArtifactValidationError(f"warmup prompt text does not preserve block0 boundary for {request_id}")
                 warmup_item["block0_char_len"] = len(block0_text)
+            if len(distinct_boundaries) > 1:
+                boundary_steps: list[dict[str, Any]] = []
+                for boundary in distinct_boundaries[:-1]:
+                    step_id = f"{request_id}:b{boundary}"
+                    step_seed = build_unique_seed(
+                        tokenizer, safe_ids, step_id, tail_len, seed + 6, used_warm_seeds,
+                    )
+                    used_warm_seeds.add(step_seed)
+                    warm_seeds[step_id] = step_seed
+                    step_prompt, step_tokens, _, _ = _build_prompt_with_seed_retry(
+                        tokenizer, canonical[group], boundary, warm_seeds,
+                        step_id, [], boundary + tail_len,
+                        safe_ids, tail_len, seed + 6,
+                    )
+                    prefix_text_p = tokenizer.decode(
+                        canonical[group].token_ids[:boundary], skip_special_tokens=False,
+                    )
+                    if not prompt.startswith(prefix_text_p) or not step_prompt.startswith(prefix_text_p):
+                        raise ArtifactValidationError(
+                            f"warmup boundary {boundary} does not preserve prefix text for {request_id}"
+                        )
+                    boundary_steps.append({
+                        "shared_prefix_tokens": boundary,
+                        "prefix_char_len": len(prefix_text_p),
+                        "tail_text": step_prompt[len(prefix_text_p):],
+                        "input_tokens": len(step_tokens),
+                    })
+                warmup_item["boundary_steps"] = boundary_steps
             warmup_plan.append(warmup_item)
             logger.info(
-                "[prepare] warmup plan request_id=%s group=%s dp_rank=%d input_tokens=%d shared_prefix_tokens=%d",
-                request_id, group, rank, len(tokens), max_by_group[group],
+                "[prepare] warmup plan request_id=%s group=%s dp_rank=%d input_tokens=%d shared_prefix_tokens=%d tail_len=%d boundary_steps=%d",
+                request_id, group, rank, len(tokens), max_p, tail_len,
+                len(warmup_item.get("boundary_steps", ())),
             )
     return warmup_plan
 
@@ -913,6 +965,7 @@ def prepare_scenario(
         scenario, tokenizer, canonical, max_by_group,
         slot_safe_ids, seed_length, seed,
         input_lengths, groups, group_pools,
+        prefix_lengths=prefix_lengths,
         reserve_block0_slot=reserve_block0_slot,
         block_size=scenario.block_size,
         slot_tokens=slot_tokens,
